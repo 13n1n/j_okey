@@ -25,6 +25,7 @@ from geometry_msgs.msg import PoseStamped, Twist
 
 sys.path.insert(0, "/app")
 from common.graph import WarehouseGraph
+from common.procstats import ProcStatsSampler
 from robot_sim.logic import RobotLogic
 
 TICK = 0.05
@@ -55,6 +56,8 @@ class RobotNode(Node):
         self.create_timer(TICK, self.step)
         self.create_timer(0.1, self.publish_pose)
         self.create_timer(0.2, self.publish_status)
+        self.proc = ProcStatsSampler(1.0)  # .latest lands in status JSON
+        self.proc.start()
         self.get_logger().info(f"robot sim '{name}' online at "
                                f"({self.logic.x:.2f}, {self.logic.y:.2f})")
 
@@ -104,7 +107,10 @@ class RobotNode(Node):
         self.pub_pose.publish(p)
 
     def publish_status(self) -> None:
-        self.pub_status.publish(String(data=json.dumps(self.logic.status())))
+        data = self.logic.status()
+        if self.proc.latest:
+            data["proc"] = self.proc.latest
+        self.pub_status.publish(String(data=json.dumps(data)))
 
 
 def main() -> None:

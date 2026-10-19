@@ -1,0 +1,82 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>j_okey warehouse</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header>
+  <h1>j_okey - warehouse robot simulation <span class="sub">(VDA5050)</span></h1>
+  <span id="conn-badge" class="badge off">connecting...</span>
+  <span id="info" class="info"></span>
+</header>
+<main>
+  <nav id="tabs">
+    <button data-tab="map" class="active">map</button>
+    <button data-tab="system">system</button>
+  </nav>
+  <div id="tab-body">
+  <section id="map-pane" class="tab-pane">
+    <canvas id="map"></canvas>
+    <div id="map-hint" class="hint">click a robot to select</div>
+  </section>
+  <section id="system-pane" class="tab-pane" hidden>
+    <h2>Pods &amp; processes</h2>
+    <table id="system-table">
+      <thead>
+        <tr><th>container</th><th>pod</th><th>state</th><th>uptime</th>
+            <th>CPU (1 core)</th><th>MEM</th><th>limits</th><th>image</th></tr>
+      </thead>
+      <tbody></tbody>
+    </table>
+    <div id="system-note" class="hint">
+      CPU/MEM are per application process (psutil via j_okey/telemetry);
+      name/state/uptime from podman (label j_okey=1). Mosquitto has no python
+      telemetry - podman data only.
+    </div>
+  </section>
+  </div>
+  <aside id="side">
+    <div id="fleet-view">
+      <h2>Fleet</h2>
+      <table id="fleet-table">
+        <thead><tr><th>robot</th><th>status</th><th>order</th><th>goal</th><th>errors</th></tr></thead>
+        <tbody></tbody>
+      </table>
+      <button id="add-robot" class="primary">Add robot</button>
+    </div>
+    <div id="inspector" hidden>
+      <h2 id="insp-name"></h2>
+      <div class="metrics">
+        <div><label>status</label><b id="insp-status"></b></div>
+        <div><label>mode</label><b id="insp-mode"></b></div>
+        <div><label>position</label><b id="insp-pos"></b></div>
+        <div><label>order</label><b id="insp-order"></b></div>
+      </div>
+      <div id="insp-errors" class="errors"></div>
+      <h3>Manual control (hold W/S/A/D)</h3>
+      <div class="pad">
+        <span></span><button data-dir="forward">W</button><span></span>
+        <button data-dir="left">A</button><button data-dir="backward">S</button><button data-dir="right">D</button>
+      </div>
+      <h3>Actions</h3>
+      <div class="actions">
+        <button id="act-stop">Stop</button>
+        <button id="act-resume">Resume auto</button>
+        <button id="act-fault">Simulate stuck</button>
+        <button id="act-clear">Clear fault</button>
+      </div>
+      <button id="act-remove" class="danger">Remove robot</button>
+      <div id="remove-confirm" hidden>
+        <p>Removing <b id="rm-name"></b> wipes its current task and pod. Continue?</p>
+        <button id="rm-yes" class="danger">Yes, remove</button>
+        <button id="rm-no">Cancel</button>
+      </div>
+    </div>
+  </aside>
+</main>
+<script src="/static/app.js"></script>
+</body>
+</html>

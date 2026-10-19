@@ -10,9 +10,11 @@ IMAGE="${ROBOT_IMAGE:-j_okey/ros:jazzy}"
 NET="${NET_NAME:-j_okey}"
 
 $POD pod exists "$NAME" && $POD pod rm -f "$NAME" >/dev/null || true
-$POD pod create --network "$NET" --name "$NAME" >/dev/null
+$POD pod create --network "$NET" --label j_okey=1 --name "$NAME" >/dev/null
 
-$POD run -d --pod "$NAME" --name "$NAME-sim" \
+# robot containers are capped at 1 CPU core / 128 MB (see docs/architecture.md)
+$POD run -d --pod "$NAME" --name "$NAME-sim" --label j_okey=1 \
+  --cpus=1 --memory=128m \
   -e ROS_LOCALHOST_ONLY=1 -e ROS_DOMAIN_ID=42 \
   "$IMAGE" \
   python3 /app/robot_sim/robot_node.py --ros-args \
@@ -21,7 +23,8 @@ $POD run -d --pod "$NAME" --name "$NAME-sim" \
     -p init_x:="${INIT_X:-1.0}" \
     -p init_y:="${INIT_Y:-1.0}" >/dev/null
 
-$POD run -d --pod "$NAME" --name "$NAME-bridge" \
+$POD run -d --pod "$NAME" --name "$NAME-bridge" --label j_okey=1 \
+  --cpus=1 --memory=128m \
   -e ROS_LOCALHOST_ONLY=1 -e ROS_DOMAIN_ID=42 \
   -e ROBOT_NAME="$NAME" -e MQTT_HOST="${MQTT_HOST:-mosquitto}" \
   "$IMAGE" \

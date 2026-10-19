@@ -1,4 +1,4 @@
-# j_okey - warehouse robot simulation (ROS 2 Jazzy + VDA5050 + Streamlit)
+# j_okey - warehouse robot simulation (ROS 2 Jazzy + VDA5050 + Web GUI)
 
 Test assignment: a warehouse map, robot simulators, and an order orchestrator
 controlling a fleet. Each robot is a separate pod running ROS 2 Jazzy nodes;
@@ -39,11 +39,17 @@ python3 -m pytest
   reservations so routes never overlap, blocks the graph around stuck/offline
   robots, collision watch (proximity -> both stop, one backs off), order rate
   limiting, robot lifecycle (spawn on free parking / kill + task wipe).
-- **GUI** (`gui/`): left = live map canvas (robots are circles with a forward
-  "eye" dot), right = inspector. Select a robot: manual teleoperation with
-  W/S/A/D keys (0.5 s per press), stop/resume, fault injection, remove (with
-  task-wipe warning). No selection: fleet table (active / idle / with task /
-  manual / stuck / offline) and an Add-robot button with funny unique names.
+- **GUI** (`gui/`): FastAPI + WebSockets + Canvas. Tabs: **map** (live map
+  with coordinate axes; robots are eyeballs whose pupil points along
+  heading; click a robot or table row to select) and **system** (all
+  containers: pod/state/uptime from podman + CPU/MEM of each application
+  process and the 1 CPU / 128 MB robot limits). Inspector: manual
+  teleoperation with W/S/A/D keys (hold to drive, 0.5 s quantum per press),
+  stop/resume, fault injection, remove (with task-wipe warning). No
+  selection: fleet table (active / idle / with task / manual / stuck /
+  offline) and an Add-robot button with funny unique names. Updates are
+  seamless: 10 Hz WebSocket snapshots, canvas redraw per frame, no page
+  reloads.
 
 ## Layout
 
@@ -53,9 +59,9 @@ python3 -m pytest
 | `robot_sim/` | robot kinematics + ROS 2 node |
 | `vda_bridge/` | ROS 2 <-> MQTT gateway node |
 | `orchestrator/` | dispatcher, planner, fleet state |
-| `gui/` | streamlit app, canvas, MQTT client |
+| `gui/` | FastAPI/WebSocket server + canvas front-end |
 | `deploy/` | Containerfiles, mosquitto config, run/spawn scripts |
-| `tests/` | pytest suite (32 tests) |
+| `tests/` | pytest suite (44 tests) |
 | `docs/` | per-part documentation |
 
 ## Docs

@@ -8,7 +8,7 @@ podman network "j_okey" (bridge, DNS)
 +-- pod j_okey-dispatch (published 8501 -> host)
 |   +-- mosquitto     MQTT broker (port 1883, anonymous, no persistence)
 |   +-- orchestrator  fleet control (python3 + paho-mqtt, host podman socket mounted)
-|   +-- gui           streamlit + plotly (MQTT client)
+|   +-- gui           FastAPI + WebSockets + Canvas (server.py, static/)
 |
 +-- pod <robot-name>          (one per robot, spawned at runtime)
 |   +-- <name>-sim     ROS 2 node: robot_sim/robot_node.py
@@ -40,8 +40,10 @@ podman network "j_okey" (bridge, DNS)
   staleness detection (no state for 3 s -> offline).
 - `connection` Last Will fires `OFFLINE` when a robot pod dies - the
   orchestrator keeps the last node blocked and stops assigning work.
-- GUI subscribes to everything read-only and publishes instant actions for
-  manual control.
+- The GUI server holds the only browser-facing MQTT client: browsers get
+  curated JSON snapshots over `/ws` at 10 Hz (world object only when it
+  changes) and send control commands back over the same socket, which the
+  server maps 1:1 onto MQTT topics. No page reloads, no DOM re-mounts.
 
 ## Business logic (orchestrator, 1 Hz loop)
 
@@ -52,9 +54,31 @@ podman network "j_okey" (bridge, DNS)
    node (hop distance >= 50% of eccentricity, articulation points excluded,
    parking spots excluded), path locked via node/edge reservations
 
+## Resource limits
+
+- Every **robot container** (`*-sim`, `*-bridge`) runs capped:
+  `--cpus=1 --memory=128m` (set in `deploy/spawn_robot.sh`).
+- `orchestrator`, `gui`, `mosquitto` run unlimited - the orchestrator is the
+  fleet brain and gets everything the host has.
+- All pods/containers carry `--label j_okey=1` so fleet queries
+  (`podman ps --filter label=j_okey=1`) never pick up unrelated host
+  containers.
+
+## System telemetry (GUI "system" tab)
+
+- Every python component self-reports its **application process** stats at
+  1 Hz on `j_okey/telemetry/<container>` (psutil: CPU % of one core, RSS MB,
+  uptime) - `common/procstats.py`, wired into robot_sim (via its status JSON,
+  forwarded by the bridge), bridge, orchestrator and gui.
+- The GUI server also reads the podman socket (mounted read-write next to
+  the orchestrator's): `podman ps/pod ls --filter label=j_okey=1` every 3 s
+  for container name, pod, state and uptime.
+- The system tab joins both sources by container name; mosquitto has no
+  python telemetry and shows podman data only.
+
 ## Images
 
 - `deploy/Containerfile.ros` - `ros:jazzy-ros-base` + paho-mqtt + project
   code; no colcon build needed (nodes use only stock messages).
-- `deploy/Containerfile.dispatch` - `python:3.12-slim` + streamlit/plotly/
+- `deploy/Containerfile.dispatch` - `python:3.12-slim` + fastapi/uvicorn/
   paho/podman-cli + orchestrator + gui code.

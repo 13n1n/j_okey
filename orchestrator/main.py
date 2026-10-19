@@ -23,6 +23,7 @@ import paho.mqtt.client as mqtt
 sys.path.insert(0, "/app")
 from common.graph import WarehouseGraph
 from common.names import robot_name
+from common.procstats import ProcStatsSampler
 from common.vda5050 import msgs
 from orchestrator.fleet import Fleet
 from orchestrator.planner import Reservations, TokenBucket, far_targets, plan_path
@@ -56,7 +57,11 @@ class Orchestrator:
         self.mq.on_message = self.on_message
         self.mq.connect(MQTT_HOST, 1883, keepalive=30)
         self.mq.loop_start()
+        ProcStatsSampler(1.0, self._publish_telemetry).start()
         threading.Thread(target=self.control_loop, daemon=True).start()
+
+    def _publish_telemetry(self, proc: dict) -> None:
+        self.mq.publish("j_okey/telemetry/orchestrator", json.dumps(proc), qos=0)
 
     def _hdr(self) -> int:
         self.header += 1

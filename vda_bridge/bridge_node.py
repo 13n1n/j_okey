@@ -22,9 +22,11 @@ from std_msgs.msg import String
 import paho.mqtt.client as mqtt
 
 sys.path.insert(0, "/app")
+from common.procstats import ProcStatsSampler
 from common.vda5050 import msgs
 
 STATE_HZ = 2.0
+TELEMETRY_TOPIC = "j_okey/telemetry/"
 
 
 class BridgeNode(Node):
@@ -50,7 +52,9 @@ class BridgeNode(Node):
         self.mq.on_message = self.on_message
         self.mq.connect(os.environ.get("MQTT_HOST", "mosquitto"), 1883, keepalive=30)
         self.mq.loop_start()
+        ProcStatsSampler(1.0, self._publish_own_telemetry).start()
 
+        self.create_timer(1.0, self.push_telemetry)
         self.create_timer(1.0 / STATE_HZ, self.push_state)
         self.create_timer(0.02, self.drain_ros_tx)
         self.get_logger().info(f"bridge for '{self.name}' started")
@@ -97,6 +101,14 @@ class BridgeNode(Node):
                 self.ros_tx.put(("action", json.dumps(cmd)))
 
     # --- ROS side ----------------------------------------------------------
+    def _publish_own_telemetry(self, proc: dict) -> None:
+        self.mq.publish(TELEMETRY_TOPIC + f"{self.name}-bridge", json.dumps(proc), qos=0)
+
+    def push_telemetry(self) -> None:
+        sim_proc = self.last_state.get("proc")
+        if sim_proc:
+            self.mq.publish(TELEMETRY_TOPIC + f"{self.name}-sim", json.dumps(sim_proc), qos=0)
+
     def on_status(self, msg: String) -> None:
         self.last_state = json.loads(msg.data)
 
