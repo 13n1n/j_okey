@@ -1,0 +1,25 @@
+# Comment for the assessor (translate/adapt when submitting)
+
+Difficulty: medium. The interesting parts were the fleet-level decisions -
+graph reservations vs. naive pathing, deciding what "collision" means with
+no physics engine (stop + back-off asymmetry), and cutting VDA5050 down to
+the smallest honest subset that still looks like VDA5050 on the wire.
+
+Approach choices worth mentioning:
+
+- Skipped Gazebo deliberately: every readiness criterion is about routing
+  and fleet behavior, so a kinematic ROS 2 node + VDA5050 MQTT spends the
+  effort where the assignment scores it.
+- Each robot is a real ROS 2 Jazzy pod (rclpy, std_msgs/geometry_msgs, DDS
+  scoped to the pod), bridged to mosquitto through a per-robot gateway
+  node - the same split a real AGV fleet would have.
+- The orchestrator is plain Python over MQTT (the spec allows it) and talks
+  to the host podman socket to spawn/kill robot pods at runtime.
+
+What I would add next: sliding-window reservations instead of full-path
+locks, proper VDA5050 order stitching (base + horizon), and replayable
+integration tests against a scripted broker. The "dark workshop" scenario
+made fleet debugging surprisingly fun.
+
+Skipped / not checked: no Gazebo visualization, no battery model, no
+multi-host networking, GUI not tested on browsers other than Firefox/Chromium.
