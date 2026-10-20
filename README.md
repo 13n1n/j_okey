@@ -40,14 +40,15 @@ lib/                     shared domain (pure python + pydantic, no FastAPI) —
 │                        used by BOTH the web server and the ROS2 robot nodes
 ├── models.py            MapGraph/Node/Edge (map/*.json), Task (comparable:
 │                        __lt__ = priority desc, FIFO within priority)
-├── vda5050.py           Order, OrderNode/Edge, Action, State (camelCase wire)
+├── rpc.py               wire protocol (VDA5050-flavoured, camelCase): Program
+│                        of flat parts — rotate/move/wait/grab/drop — and State
 ├── graph.py             adjacency + Dijkstra
 ├── world.py             deterministic physics: fixed dt, non-holonomic body
 │                        (forward/backward only, 1.5 m/s, infinite accel),
 │                        160 deg/s pivot, inelastic infinite-mass border
 │                        walls (slide, never bounce), 1 m node-to-wall margin
-└── agent.py             RobotAgent: VDA5050 order executor + drive policy,
-                         wait/pick/drop actions, 5 Hz State emission
+└── agent.py             RobotAgent: Program executor + drive policy,
+                         wait/grab/drop are timed dwells, 5 Hz State emission
 server/
 ├── dispatcher.py        the dispatcher, part of the web server:
 │                        metaclass=PyMemoized singleton (keyed on name),
@@ -65,8 +66,8 @@ robot_sim/
 └── node.py              rclpy shell (params, ~/pose, ~/status topics)
 ```
 
-The dispatcher's fleet view derives **exclusively from incoming VDA5050
-State messages** — local (MemoryTransport) and deployed (MQTT) robots are
+The dispatcher's fleet view derives **exclusively from incoming State
+messages** — local (MemoryTransport) and deployed (MQTT) robots are
 indistinguishable to it. Robots without a state for 2 s count as `offline`.
 
 ## API
@@ -76,17 +77,18 @@ indistinguishable to it. Robots without a state for 2 s count as `offline`.
 | `GET /api/map` | warehouse graph (nodes, edges, bounds) |
 | `GET /api/state` | fleet snapshot: robots, routes, action nodes, queue count |
 | `GET /api/queue` | queued tasks in dispatch order |
-| `POST /api/tasks` | submit `{steps: [{node, action?, duration?}], priority}` |
+| `POST /api/tasks` | submit `{node, action?, duration?, priority?}` (flat, one goal node) |
 | `DELETE /api/queue/{id}` | drop a queued task |
 | `GET /api/tasks` | task history |
-| `POST /api/events/spawn` | queue a random task (random priority 0–3, 40% with an action) |
+| `POST /api/events/spawn` | queue a random task (random priority 0–3, ~25% with a dwell action) |
 | `POST /api/events/auto` | `{enabled}` — auto-queue random tasks (dark-factory seed) |
 | `POST /api/robots` | add robot (local sim or podman pod, free parking node) |
+| `DELETE /api/robots/{serial}` | remove a robot |
 | `POST /api/robots/{serial}/orders/cancel` | cancel the robot's active order |
 
-`wait` actions dwell for `duration` seconds; `pick`/`drop` are instant
-(API-level only for now). Action nodes are painted orange in the UI, the
-whole route is drawn as an orange polyline.
+`wait`/`grab`/`drop` actions all dwell for `duration` seconds at the node
+(the action is simulated by a timer). Action nodes are painted orange in the
+UI, the whole route is drawn as an orange polyline.
 
 ## Intentionally out of scope (v0.1)
 

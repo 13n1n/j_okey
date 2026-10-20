@@ -3,11 +3,12 @@ from __future__ import annotations
 
 import random
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, field_validator
 
-from server.dispatcher import get_dispatcher
-from lib.models import ACTIONS, TaskStep
+from lib.models import ACTIONS
+from server.dispatcher import Dispatcher
+from server.robots_factory import RobotFactory
 
 router = APIRouter(prefix="/api")
 
@@ -16,10 +17,22 @@ _NAME_NOUNS = ["waffle", "pelican", "falcon", "tiger", "panda"]
 _rng = random.Random()
 
 
-class StepIn(BaseModel):
+def dispatcher(request: Request) -> Dispatcher:
+    return request.app.state.dispatcher
+
+
+D = Depends(dispatcher)
+
+
+def factory(request: Request) -> RobotFactory:
+    return request.app.state.factory
+
+
+class TaskIn(BaseModel):
     node: str
     action: str | None = None
     duration: float = 2.0
+    priority: int = 0
 
     @field_validator("action")
     @classmethod
@@ -27,11 +40,6 @@ class StepIn(BaseModel):
         if v is not None and v not in ACTIONS:
             raise ValueError(f"action must be one of {ACTIONS}")
         return v
-
-
-class TaskIn(BaseModel):
-    steps: list[StepIn]
-    priority: int = 0
 
 
 class AutoIn(BaseModel):
@@ -43,7 +51,7 @@ class RobotIn(BaseModel):
     node: str | None = None
 
 
-def _generate_name(d) -> str:
+def _generate_name(d: Dispatcher) -> str:
     taken = set(d.serials())
     while True:
         name = f"{_rng.choice(_NAME_PREFIXES)}-{_rng.choice(_NAME_NOUNS)}-{_rng.randint(0, 99)}"
@@ -52,60 +60,54 @@ def _generate_name(d) -> str:
 
 
 @router.get("/map")
-def get_map():
-    return get_dispatcher().map.model_dump()
+def get_map(d: Dispatcher = D):
+    return d.map.model_dump()
 
 
 @router.get("/state")
-def get_state():
-    return get_dispatcher().snapshot()
+def get_state(d: Dispatcher = D):
+    return d.snapshot()
 
 
 @router.get("/queue")
-def get_queue():
-    return [t.model_dump(mode="json") for t in get_dispatcher().queued()]
+def get_queue(d: Dispatcher = D):
+    return [t.model_dump(mode="json") for t in d.queued()]
 
 
 @router.get("/tasks")
-def get_tasks():
-    return [t.model_dump(mode="json") for t in get_dispatcher().task_history()]
+def get_tasks(d: Dispatcher = D):
+    return [t.model_dump(mode="json") for t in d.task_history()]
 
 
 @router.post("/tasks", status_code=201)
-def post_task(body: TaskIn):
-    d = get_dispatcher()
-    if not body.steps:
-        raise HTTPException(422, "task needs at least one step")
-    for s in body.steps:
-        try:
-            d.map.node(s.node)
-        except KeyError:
-            raise HTTPException(422, f"unknown node {s.node!r}") from None
-    return d.submit_task([TaskStep(**s.model_dump()) for s in body.steps], body.priority).model_dump(mode="json")
+def post_task(body: TaskIn, d: Dispatcher = D):
+    try:
+        d.map.node(body.node)
+    except KeyError:
+        raise HTTPException(422, f"unknown node {body.node!r}") from None
+    return d.submit_task(body.node, body.priority, body.action, body.duration).model_dump(mode="json")
 
 
 @router.delete("/queue/{task_id}", status_code=204)
-def delete_queue(task_id: str):
-    if not get_dispatcher().remove_queued(task_id):
+def delete_queue(task_id: str, d: Dispatcher = D):
+    if not d.remove_queued(task_id):
         raise HTTPException(404, "no such queued task")
 
 
 @router.post("/events/spawn", status_code=201)
-def post_spawn_event():
-    return get_dispatcher().spawn_random_event().model_dump(mode="json")
+def post_spawn_event(d: Dispatcher = D):
+    return d.spawn_random_event().model_dump(mode="json")
 
 
 @router.post("/events/auto")
-def post_auto(body: AutoIn):
-    d = get_dispatcher()
+def post_auto(body: AutoIn, d: Dispatcher = D):
     d.auto_events = body.enabled
     return {"autoEvents": d.auto_events}
 
 
 @router.post("/robots", status_code=201)
-def post_robot(request: Request, body: RobotIn | None = None):
+def post_robot(request: Request, body: RobotIn | None = None, d: Dispatcher = D):
     body = body or RobotIn()
-    d = get_dispatcher()
     serial = body.serial or _generate_name(d)
     if body.node is None:
         occupied = {r["lastNodeId"] for r in d.snapshot()["robots"]}
@@ -119,9 +121,8 @@ def post_robot(request: Request, body: RobotIn | None = None):
             d.map.node(node)
         except KeyError:
             raise HTTPException(422, f"unknown node {node!r}") from None
-    factory = request.app.state.factory
     try:
-        factory.create(serial, node)
+        request.app.state.factory.create(serial, node)
     except ValueError as e:
         raise HTTPException(409, str(e)) from None
     except RuntimeError as e:
@@ -129,8 +130,15 @@ def post_robot(request: Request, body: RobotIn | None = None):
     return {"serial": serial, "node": node}
 
 
+@router.delete("/robots/{serial}", status_code=204)
+def delete_robot(serial: str, request: Request, d: Dispatcher = D):
+    if serial not in d.serials():
+        raise HTTPException(404, "no such robot")
+    request.app.state.factory.destroy(serial)
+
+
 @router.post("/robots/{serial}/orders/cancel")
-def post_cancel(serial: str):
-    if not get_dispatcher().cancel_robot(serial):
-        raise HTTPException(404, "robot has no active order")
+def post_cancel(serial: str, d: Dispatcher = D):
+    if not d.cancel_robot(serial):
+        raise HTTPException(404, "robot has no active program")
     return {"cancelled": serial}

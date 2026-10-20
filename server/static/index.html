@@ -521,9 +521,18 @@
                     </div>
                     <div class="inspector-row">
                         <span class="inspector-label">order:</span>
-                        <span class="inspector-value">${r.orderId}</span>
+                        <span class="inspector-value">${r.programId}</span>
                     </div>
                 `;
+                const btn = document.createElement('button');
+                btn.className = 'btn';
+                btn.textContent = 'remove robot';
+                btn.style.cssText = 'text-align:center;margin-top:14px;';
+                btn.addEventListener('click', () =>
+                    fetch(`/api/robots/${encodeURIComponent(state.selected)}`, { method: 'DELETE' })
+                        .then(() => { state.selected = null; this.updateTable(); this.updateInspector(); })
+                        .catch(console.error));
+                this.inspectorContent.appendChild(btn);
             }
 
             updateTable() {
@@ -534,7 +543,7 @@
                     tr.innerHTML = `
                         <td>${r.serial}</td>
                         <td>${r.status}</td>
-                        <td>${r.orderId}</td>
+                        <td>${r.programId}</td>
                         <td>${r.goal}</td>
                         <td>${r.errors.join(', ')}</td>
                     `;

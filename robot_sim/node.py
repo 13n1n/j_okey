@@ -4,7 +4,8 @@
 Parameters: robot_name, map_file, init_x, init_y, mqtt_host, mqtt_port.
 ROS topics (ecosystem compliance / inspection): ~/pose (PoseStamped),
 ~/status (String, full VDA5050 state JSON) at 10 Hz.
-VDA5050 transport runs on MQTT: uagv/<name>/order in, uagv/<name>/state out.
+VDA5050-style RPC transport runs on MQTT: uagv/<name>/program in,
+uagv/<name>/state out.
 """
 from __future__ import annotations
 

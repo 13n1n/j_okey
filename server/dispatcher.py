@@ -1,20 +1,18 @@
 """Dispatcher: part of the web server, a memoized singleton managing all
 robots and the prioritized task queue.
 
-Assignment algorithm (v0.1): strictly serial — one active order in the whole
-fleet. The queue is a queue.PriorityQueue of comparable Tasks (priority
-desc, FIFO within a priority); cancelled entries are skipped lazily. The
-fleet view is built exclusively from incoming VDA5050 State messages, so
-local (MemoryTransport) and deployed (MQTT) robots are handled by exactly
-the same code path.
+Assignment algorithm (v0.1): strictly serial — one active program in the
+whole fleet. The queue is a queue.PriorityQueue of comparable Tasks (priority
+desc, FIFO within a priority); cancelled entries are skipped lazily.
 
-Singleton: metaclass=PyMemoized keys instances on the first ctor arg (`name`,
-the map name) — same name returns the same instance; weak references let
-unreferenced instances (e.g. one per test) be collected.
+No persistent state: everything lives in RAM. Only robots this process
+created (startup locals, POST /api/robots) are tracked — State messages from
+unknown serials are ignored, so no ghosts survive a server restart.
 """
 from __future__ import annotations
 
 import itertools
+import math
 import queue
 import random
 import threading
@@ -24,20 +22,21 @@ from pysingleton import PyMemoized
 
 from lib.agent import RobotAgent
 from lib.graph import Graph, PathNotFound
-from lib.models import ACTIONS, DROP, PICK, WAIT, MapGraph, Task, TaskStep
-from lib.vda5050 import Action, ActionParameter, NodePosition, Order, OrderEdge, OrderNode, State
-from lib.world import Body, PhysicalWorld
+from lib.models import ACTIONS, MapGraph, Task
+from lib.rpc import AgvPosition, Part, Program, State
+from lib.world import Body, PhysicalWorld, angle_diff
 from server.transport import Transport
 
 CONNECTED_TIMEOUT = 2.0  # s without a state -> robot counts as offline
 
 
 class RobotRecord:
-    def __init__(self, serial: str) -> None:
+    def __init__(self, serial: str, node_id: str, x: float, y: float) -> None:
         self.serial = serial
-        self.state = State(serial_number=serial)
+        self.state = State(serial_number=serial, last_node_id=node_id,
+                           agv_position=AgvPosition(x=x, y=y, theta=0.0))
         self.updated = 0.0
-        self.order: Order | None = None
+        self.program: Program | None = None
         self.task_id: str | None = None
 
     def apply(self, state: State) -> None:
@@ -48,7 +47,7 @@ class RobotRecord:
         return (time.monotonic() - self.updated) < CONNECTED_TIMEOUT
 
     def idle(self) -> bool:
-        return self.connected() and not self.state.order_id
+        return self.connected() and not self.state.program_id
 
 
 class Dispatcher(metaclass=PyMemoized):
@@ -72,19 +71,42 @@ class Dispatcher(metaclass=PyMemoized):
         transport.on_state(self._on_state)
 
     # --- robots ---------------------------------------------------------------
-    def spawn_local_robot(self, serial: str, node_id: str) -> None:
+    def register(self, serial: str, node_id: str) -> RobotRecord:
+        """Track a robot (e.g. a freshly spawned pod) before its first state."""
         with self._lock:
             if serial in self._records:
                 raise ValueError(f"robot {serial!r} already exists")
             node = self.map.node(node_id)
+            record = self._records[serial] = RobotRecord(serial, node_id, node.x, node.y)
+            return record
+
+    def spawn_local_robot(self, serial: str, node_id: str) -> None:
+        with self._lock:
+            node = self.map.node(node_id)
             body = self.world.add_body(Body(node.x, node.y))
-            agent = RobotAgent(serial, body, lambda st: self.transport.publish_state(serial, st))
+            agent = RobotAgent(serial, body, self.map,
+                               lambda st: self.transport.publish_state(serial, st))
             agent.set_last_known_node(node_id)
             self._agents[serial] = agent
-            record = RobotRecord(serial)
+            record = self.register(serial, node_id)
             record.apply(agent.build_state())
-            self._records[serial] = record
-            self.transport.register_robot(serial, agent.receive_order)  # type: ignore[arg-type]
+            self.transport.register_robot(serial, agent.receive_program)  # type: ignore[arg-type]
+
+    def remove_robot(self, serial: str) -> bool:
+        """Forget a robot; local agents/bodies are torn out of the world too."""
+        with self._lock:
+            record = self._records.get(serial)
+            if record is None:
+                return False
+            if record.task_id == self._active_task_id:
+                self._cancel_active_task()
+            self.transport.publish_program(serial, Program(program_id="", serial_number=serial))
+            self.transport.unregister_robot(serial)
+            self._records.pop(serial, None)
+            agent = self._agents.pop(serial, None)
+            if agent is not None:
+                self.world.bodies.remove(agent.body)
+            return True
 
     def serials(self) -> list[str]:
         return sorted(self._records)
@@ -93,21 +115,23 @@ class Dispatcher(metaclass=PyMemoized):
         with self._lock:
             record = self._records.get(serial)
             if record is None:
-                record = self._records[serial] = RobotRecord(serial)  # MQTT robots self-register
-            prev_order = record.state.order_id
+                return  # unknown serial (server restarted, pod left over): ignore
+            prev_program = record.state.program_id
             record.apply(state)
-            if prev_order and not state.order_id:  # order finished or cancelled
+            if prev_program and not state.program_id:  # program finished or cancelled
                 task = self._tasks.get(record.task_id or "")
                 if task is not None and task.status == "active":
                     task.status = "done"
                 record.task_id = None
-                record.order = None
+                record.program = None
                 if task is not None and self._active_task_id == task.id:
                     self._active_task_id = None
 
     # --- tasks ------------------------------------------------------------------
-    def submit_task(self, steps: list[TaskStep], priority: int = 0) -> Task:
-        task = Task(steps=steps, priority=priority, seq=next(self._seq))
+    def submit_task(self, node: str, priority: int = 0,
+                    action: str | None = None, duration: float = 2.0) -> Task:
+        task = Task(node=node, priority=priority, seq=next(self._seq),
+                    action=action, duration=duration)
         with self._lock:
             self._tasks[task.id] = task
             self._queue.put(task)
@@ -115,10 +139,10 @@ class Dispatcher(metaclass=PyMemoized):
 
     def spawn_random_event(self) -> Task:
         goal = self._rng.choice(self.map.nodes)
-        action = self._rng.choice([None, WAIT, PICK, DROP, None])  # 40% with an action
+        action = self._rng.choice([None, *ACTIONS])
         duration = round(self._rng.uniform(1.0, 3.0), 1)
-        return self.submit_task([TaskStep(node=goal.id, action=action, duration=duration)],
-                                priority=self._rng.randint(0, 3))
+        return self.submit_task(goal.id, priority=self._rng.randint(0, 3),
+                                action=action, duration=duration)
 
     def _next_task(self) -> Task | None:
         """Pop the highest-priority queued task, skipping lazily-removed ones."""
@@ -145,55 +169,46 @@ class Dispatcher(metaclass=PyMemoized):
     def cancel_robot(self, serial: str) -> bool:
         with self._lock:
             record = self._records.get(serial)
-            if record is None or not record.state.order_id:
+            if record is None or not record.state.program_id:
                 return False
-            self.transport.publish_order(serial, Order(order_id="", serial_number=serial))
+            self.transport.publish_program(serial, Program(program_id="", serial_number=serial))
             task = self._tasks.get(record.task_id or "")
-            if task is not None and task.status == "active":
-                task.status = "cancelled"
             record.task_id = None
-            record.order = None
+            record.program = None
             if task is not None and self._active_task_id == task.id:
-                self._active_task_id = None
+                self._cancel_active_task()
             return True
+
+    def _cancel_active_task(self) -> None:
+        task = self._tasks.get(self._active_task_id or "")
+        if task is not None and task.status == "active":
+            task.status = "cancelled"
+        self._active_task_id = None
 
     def task_history(self) -> list[Task]:
         with self._lock:
             return sorted(self._tasks.values(), key=lambda t: t.created_at)
 
-    # --- planning -----------------------------------------------------------------
-    def _plan(self, task: Task, serial: str, start_node: str) -> Order:
-        route = [start_node]
-        step_ends: list[int] = []  # route index of each step's target node
+    # --- compilation ---------------------------------------------------------------
+    def _compile(self, task: Task, serial: str, start_node: str, heading: float) -> Program:
+        """Route -> flat RPC parts: rotate + move per hop, dwell at the goal.
+        shortcut: assumes unit axis-aligned edges (true for all shipped maps)."""
+        parts: list[Part] = []
+        heading %= 2 * math.pi
         prev = start_node
-        for step in task.steps:
-            route += self.graph.shortest_path(prev, step.node)[1:]
-            step_ends.append(len(route) - 1)
-            prev = step.node
-        nodes = [
-            OrderNode(
-                node_id=nid,
-                sequence_id=i,
-                node_position=self.map.node(nid).position,
-            ) for i, nid in enumerate(route)
-        ]
-        for step, end in zip(task.steps, step_ends):
-            if step.action in ACTIONS:
-                nodes[end].actions.append(Action(
-                    action_id=f"{task.id}-{end}",
-                    action_type=step.action,
-                    blocking_type="HARD" if step.action == WAIT else "SOFT",
-                    action_parameters=(
-                        [ActionParameter(key="duration", value=step.duration)]
-                        if step.action == WAIT else []),
-                ))
-        edges = [
-            OrderEdge(edge_id=f"{route[i]}-{route[i+1]}", sequence_id=i,
-                      start_node_id=route[i], end_node_id=route[i + 1])
-            for i in range(len(route) - 1)
-        ]
-        return Order(order_id=task.id, priority=task.priority,
-                     serial_number=serial, nodes=nodes, edges=edges)
+        for node_id in self.graph.shortest_path(start_node, task.node)[1:]:
+            nxt = self.map.node(node_id)
+            bearing = math.atan2(nxt.y - self.map.node(prev).y, nxt.x - self.map.node(prev).x)
+            deg = math.degrees(angle_diff(bearing, heading))
+            if abs(deg) > 0.5:
+                parts.append(Part(op="rotate", deg=round(deg)))
+            parts.append(Part(op="move", meters=1.0, node=node_id))
+            heading = bearing
+            prev = node_id
+        if task.action in ACTIONS:
+            parts.append(Part(op=task.action, seconds=task.duration))
+        return Program(program_id=task.id, priority=task.priority,
+                       serial_number=serial, parts=parts)
 
     # --- main loop -----------------------------------------------------------------
     def tick(self, dt: float) -> None:
@@ -203,7 +218,7 @@ class Dispatcher(metaclass=PyMemoized):
             self.world.step(dt)
             for agent in self._agents.values():
                 agent.tick(dt)
-            if self._active_task_id is None:
+            if not self._queue.empty():
                 self._assign()
 
     def _assign(self) -> None:
@@ -216,17 +231,18 @@ class Dispatcher(metaclass=PyMemoized):
                 self._queue.put(task)  # nobody idle: back in the queue
                 return
             start = robot.state.last_node_id or self.map.parking_ids()[0]
+            heading = robot.state.agv_position.theta if robot.state.agv_position else 0.0
             try:
-                order = self._plan(task, robot.serial, start)
+                program = self._compile(task, robot.serial, start, heading)
             except PathNotFound:
                 task.status = "failed"
                 continue
             task.status = "active"
             task.assigned_to = robot.serial
-            robot.order = order
+            robot.program = program
             robot.task_id = task.id
             self._active_task_id = task.id
-            self.transport.publish_order(robot.serial, order)
+            self.transport.publish_program(robot.serial, program)
             return
 
     # --- snapshots -------------------------------------------------------------------
@@ -236,27 +252,31 @@ class Dispatcher(metaclass=PyMemoized):
         st = record.state
         if st.errors:
             return "error"
-        if any(a.action_status == "RUNNING" for a in st.action_states):
+        if st.waiting:
             return "waiting"
-        if st.order_id:
+        if st.program_id:
             return "moving"
         return "idle"
 
     @staticmethod
     def _remaining_route(record: RobotRecord) -> tuple[list[str], list[str]]:
-        """Orange highlight = not-yet-driven path only, from the robot's
-        reported lastNodeId through nodeStates; the driven tail is dropped."""
-        st = record.state
-        if not record.order or not st.order_id:
+        """Orange highlight = not-yet-driven path only: program move nodes
+        after the robot's lastNodeId; the driven tail is dropped."""
+        program = record.program
+        if program is None or not record.state.program_id:
             return [], []
-        route = [n.node_id for n in st.node_states]
-        head = st.last_node_id
-        if head and (not route or route[0] != head):
-            route = [head] + route  # line starts under the robot
-        action_nodes = [n.node_id for n in st.node_states if n.actions]
-        if head and any(a.action_status == "RUNNING" for a in st.action_states):
-            action_nodes.append(head)  # current node stays orange while its action runs
-        return route, action_nodes
+        route = program.route()
+        head = record.state.last_node_id
+        try:
+            remaining = route[route.index(head) + 1:] if head in route else route
+        except ValueError:
+            remaining = route
+        if head and (not remaining or remaining[0] != head):
+            remaining = [head] + remaining  # line starts under the robot
+        action_nodes = []
+        if program.dwell_part() is not None and remaining:
+            action_nodes = [remaining[-1]]  # goal node stays orange until the dwell ends
+        return remaining, action_nodes
 
     def snapshot(self) -> dict:
         with self._lock:
@@ -264,9 +284,7 @@ class Dispatcher(metaclass=PyMemoized):
             for serial in self.serials():
                 r = self._records[serial]
                 pos = r.state.agv_position
-                route, action_nodes = self._remaining_route(r) if r.order else ([], [])
-                if r.order and not route:  # acceptance state not yet arrived
-                    route, action_nodes = r.order.route(), r.order.action_nodes()
+                route, action_nodes = self._remaining_route(r)
                 robots.append({
                     "serial": serial,
                     "status": self.robot_status(r),
@@ -274,8 +292,8 @@ class Dispatcher(metaclass=PyMemoized):
                     "y": pos.y if pos else None,
                     "theta": pos.theta if pos else None,
                     "lastNodeId": r.state.last_node_id,
-                    "orderId": r.state.order_id or "-",
-                    "goal": r.order.route()[-1] if r.order else "-",
+                    "programId": r.state.program_id or "-",
+                    "goal": route[-1] if route else r.state.last_node_id,
                     "errors": [e.error_type for e in r.state.errors] or ["-"],
                     "route": route,
                     "actionNodes": action_nodes,
@@ -287,3 +305,7 @@ class Dispatcher(metaclass=PyMemoized):
                 "robots": robots,
             }
 
+
+def angle_wrap(a: float) -> float:
+    """Wrap radians to (-pi, pi]."""
+    return (a + math.pi) % (2 * math.pi) - math.pi

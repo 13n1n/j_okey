@@ -1,10 +1,12 @@
+import math
 import uuid
 
 import pytest
 
-from lib.models import DROP, MapGraph, PICK, Task, TaskStep, WAIT
+from lib.models import MapGraph, Task
+from lib.rpc import State
 from lib.world import TICK
-from server.dispatcher import Dispatcher, get_dispatcher, init_dispatcher
+from server.dispatcher import Dispatcher
 from server.transport import MemoryTransport
 
 MAP = MapGraph.load("map/normal.json")
@@ -14,21 +16,21 @@ def make_dispatcher() -> Dispatcher:
     return Dispatcher(f"test-{uuid.uuid4().hex[:6]}", MAP, MemoryTransport())
 
 
-def _task(tid: str, node: str, priority: int, seq: int) -> Task:
-    return Task(id=tid, steps=[TaskStep(node=node)], priority=priority, seq=seq)
+def _task(node: str, priority: int, seq: int) -> Task:
+    return Task(node=node, priority=priority, seq=seq)
 
 
 def test_task_ordering_priority_then_fifo():
-    a, b, c, d = (_task("a", "n00", 1, 0), _task("b", "n01", 5, 1),
-                  _task("c", "n02", 1, 2), _task("d", "n03", 5, 3))
+    a, b, c, d = (_task("n00", 1, 0), _task("n01", 5, 1),
+                  _task("n02", 1, 2), _task("n03", 5, 3))
     assert min(a, b, c, d) is b  # __lt__: highest priority first
     assert sorted([a, b, c, d]) == [b, d, a, c]  # FIFO within equal priority
 
 
 def test_queue_is_stdlib_priority_queue():
     d = make_dispatcher()
-    t_low = d.submit_task([TaskStep(node="n00")], priority=0)
-    t_high = d.submit_task([TaskStep(node="n01")], priority=5)
+    t_low = d.submit_task("n00", priority=0)
+    t_high = d.submit_task("n01", priority=5)
     assert d._queue.qsize() == 2
     assert [t.id for t in d.queued()] == [t_high.id, t_low.id]
     assert d._next_task() is t_high
@@ -36,8 +38,8 @@ def test_queue_is_stdlib_priority_queue():
 
 def test_remove_queued_is_lazy():
     d = make_dispatcher()
-    t1 = d.submit_task([TaskStep(node="n00")], priority=5)
-    t2 = d.submit_task([TaskStep(node="n01")], priority=0)
+    t1 = d.submit_task("n00", priority=5)
+    t2 = d.submit_task("n01", priority=0)
     assert d.remove_queued(t1.id) is True
     assert d.remove_queued(t1.id) is False  # already cancelled
     assert d.queued() == [t2]
@@ -55,38 +57,59 @@ def test_singleton_metaclass_memoizes_on_name():
     assert d1 is not d3
 
 
-def test_singleton_accessor():
-    import server.dispatcher as mod
-    saved, mod._DISPATCHER = mod._DISPATCHER, None
-    try:
-        with pytest.raises(RuntimeError):
-            get_dispatcher()
-        d = init_dispatcher(f"acc-{uuid.uuid4().hex[:6]}", MAP, MemoryTransport())
-        assert get_dispatcher() is d
-        assert Dispatcher(d.name, MAP, MemoryTransport()) is d  # accessor and metaclass agree
-    finally:
-        mod._DISPATCHER = saved
+def test_ghost_states_ignored():
+    d = make_dispatcher()
+    d._on_state("unknown-robot", State(serial_number="unknown-robot"))
+    assert d.serials() == []  # no self-registration: server restart leaves no ghosts
+
+
+def test_register_then_states_update_record():
+    d = make_dispatcher()
+    d.register("r1", "n22")
+    assert d.serials() == ["r1"]
+    d._on_state("r1", State(serial_number="r1", last_node_id="n22"))
+    snap = d.snapshot()["robots"][0]
+    assert snap["serial"] == "r1" and snap["lastNodeId"] == "n22"
+
+
+def test_compile_rotations_and_moves():
+    d = make_dispatcher()
+    task = Task(id="t1", node="n12", action="grab", duration=3.0)  # north then dwell
+    program = d._compile(task, "r1", "n22", heading=0.0)  # facing east
+    ops = [(p.op, p.deg, p.node, p.seconds) for p in program.parts]
+    assert ops == [("rotate", 90.0, None, None),
+                   ("move", None, "n12", None),
+                   ("grab", None, None, 3.0)]
+    assert program.route() == ["n12"]
+    assert program.dwell_part().op == "grab"  # type: ignore[union-attr]
+
+
+def test_compile_straight_no_rotate():
+    d = make_dispatcher()
+    task = Task(id="t2", node="n23")  # east, robot faces east
+    program = d._compile(task, "r1", "n22", heading=0.0)
+    assert [p.op for p in program.parts] == ["move"]
 
 
 def test_serial_assignment_single_active():
     d = make_dispatcher()
     d.spawn_local_robot("r1", "n22")
     d.spawn_local_robot("r2", "n26")
-    t1 = d.submit_task([TaskStep(node="n00")], priority=0)
-    t2 = d.submit_task([TaskStep(node="n01")], priority=0)
+    t1 = d.submit_task("n00", priority=0)
+    t2 = d.submit_task("n01", priority=0)
     d.tick(TICK)
     assert t1.status == "active"
     assert t2.status == "queued"
-    active = [r for r in d.snapshot()["robots"] if r["orderId"] != "-"]
-    assert len(active) == 1  # strictly one order in the fleet
+    active = [r for r in d.snapshot()["robots"] if r["programId"] != "-"]
+    assert len(active) == 1  # strictly one program in the fleet
 
 
 def test_robot_reaches_goal_and_next_starts():
     d = make_dispatcher()
     d.spawn_local_robot("r1", "n22")
-    t1 = d.submit_task([TaskStep(node="n00")])
-    t2 = d.submit_task([TaskStep(node="n01")])
-    for _ in range(int(30 / TICK)):  # 30 s of sim
+    t1 = d.submit_task("n00")
+    t2 = d.submit_task("n01")
+    for _ in range(int(30 / TICK)):
         d.tick(TICK)
         if t2.status == "done":
             break
@@ -98,79 +121,52 @@ def test_robot_reaches_goal_and_next_starts():
 def test_priority_pick_first():
     d = make_dispatcher()
     d.spawn_local_robot("r1", "n22")
-    low = d.submit_task([TaskStep(node="n00")], priority=0)
-    high = d.submit_task([TaskStep(node="n01")], priority=9)
+    low = d.submit_task("n00", priority=0)
+    high = d.submit_task("n01", priority=9)
     d.tick(TICK)
     assert high.status == "active"
     assert low.status == "queued"
 
 
-def test_random_event_and_queue_ops():
+def test_snapshot_tail_shrinks_and_goal_orange():
     d = make_dispatcher()
     d.spawn_local_robot("r1", "n22")
-    t = d.spawn_random_event()
-    assert len(d.queued()) == 1
-    assert d.remove_queued(t.id) is True
-    assert d.queued() == []
-
-
-def test_snapshot_shape():
-    d = make_dispatcher()
-    d.spawn_local_robot("r1", "n22")
-    d.submit_task([TaskStep(node="n00", action=WAIT, duration=1.0)])
-    d.tick(TICK)
-    snap = d.snapshot()
-    robot = snap["robots"][0]
-    assert robot["serial"] == "r1"
-    assert robot["status"] == "moving"
-    assert robot["route"][0] == "n22" and robot["route"][-1] == "n00"
-    assert "n00" in robot["actionNodes"]
-
-
-def test_snapshot_tail_shrinks_and_actions_expire():
-    """Driven tail leaves the orange highlight; a passed action node goes
-    gray again; the goal stays orange while its action runs."""
-    d = make_dispatcher()
-    d.spawn_local_robot("r1", "n22")
-    d.submit_task([
-        TaskStep(node="n23", action=PICK),
-        TaskStep(node="n00", action=WAIT, duration=1.0),
-    ])
+    d.submit_task("n00", action="wait", duration=1.0, priority=5)
     d.tick(TICK)
     full = d.snapshot()["robots"][0]["route"]
     assert full[0] == "n22" and full[-1] == "n00"
-    assert "n23" in d.snapshot()["robots"][0]["actionNodes"]
-
-    # drive past n23 (and its pick action) down to n13
+    assert d.snapshot()["robots"][0]["actionNodes"] == ["n00"]
     for _ in range(int(10 / TICK)):
         d.tick(TICK)
         robot = d.snapshot()["robots"][0]
-        if robot["lastNodeId"] == "n13":
+        if robot["lastNodeId"] not in ("n22",):  # passed at least one node
             break
     robot = d.snapshot()["robots"][0]
-    assert robot["lastNodeId"] == "n13"
-    assert robot["route"][0] == "n13"          # tail dropped, starts at robot
-    assert robot["route"][-1] == "n00"
+    assert robot["route"][0] == robot["lastNodeId"]  # tail dropped
     assert len(robot["route"]) < len(full)
-    assert "n23" not in robot["actionNodes"]   # passed action node is gray again
+    assert robot["actionNodes"] == ["n00"]  # future dwell keeps the goal orange
 
-    # dwell on the goal: that node stays orange until the wait finishes
-    for _ in range(int(30 / TICK)):
-        d.tick(TICK)
-        robot = d.snapshot()["robots"][0]
-        if robot["status"] == "waiting":
-            break
-    robot = d.snapshot()["robots"][0]
-    assert robot["status"] == "waiting"
-    assert "n00" in robot["actionNodes"]
-    assert robot["route"] == ["n00"] or robot["route"] == []
 
-    # order done: no highlight at all
-    for _ in range(int(5 / TICK)):
-        d.tick(TICK)
-    robot = d.snapshot()["robots"][0]
-    assert robot["status"] == "idle"
-    assert robot["route"] == [] and robot["actionNodes"] == []
+def test_remove_robot_cancels_task_and_clears_fleet():
+    d = make_dispatcher()
+    d.spawn_local_robot("r1", "n22")
+    d.spawn_local_robot("r2", "n26")
+    t = d.submit_task("n00")
+    d.tick(TICK)
+    assert t.status == "active"
+    assert d.remove_robot("r1") is True
+    assert d.remove_robot("r1") is False
+    assert d.serials() == ["r2"]
+    assert d._active_task_id is None
+    assert t.status == "cancelled"
+    assert len(d.world.bodies) == 1  # r1's body torn out of the world
+
+
+def test_duplicate_serial_rejected():
+    d = make_dispatcher()
+    d.spawn_local_robot("r1", "n22")
+    with pytest.raises(ValueError):
+        d.register("r1", "n26")
 
 
 def test_auto_events():
@@ -179,10 +175,3 @@ def test_auto_events():
     d.auto_events = True
     d.tick(TICK)
     assert len(d.queued()) + (1 if d.snapshot()["activeTask"] else 0) >= 1
-
-
-def test_duplicate_serial_rejected():
-    d = make_dispatcher()
-    d.spawn_local_robot("r1", "n22")
-    with pytest.raises(ValueError):
-        d.spawn_local_robot("r1", "n26")

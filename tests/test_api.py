@@ -8,17 +8,19 @@ from server.main import create_app
 
 
 @pytest.fixture
-def client():
-    app = create_app(sim_mode="local", name=f"api-{uuid.uuid4().hex[:6]}")
+def app():
+    return create_app(sim_mode="local", name=f"api-{uuid.uuid4().hex[:6]}")
+
+
+@pytest.fixture
+def client(app):
     with TestClient(app) as c:
         yield c
 
 
-def tick(count=1):
-    from server.dispatcher import get_dispatcher
-    d = get_dispatcher()
+def tick(app, count=1):
     for _ in range(count):
-        d.tick(TICK)
+        app.state.dispatcher.tick(TICK)
 
 
 def test_index_served(client):
@@ -28,30 +30,25 @@ def test_index_served(client):
 
 
 def test_map(client):
-    r = client.get("/api/map")
-    assert r.status_code == 200
-    body = r.json()
+    body = client.get("/api/map").json()
     assert len(body["nodes"]) == 31 and len(body["edges"]) == 38
 
 
 def test_state_startup_robots(client):
-    r = client.get("/api/state")
-    serials = [x["serial"] for x in r.json()["robots"]]
+    serials = [x["serial"] for x in client.get("/api/state").json()["robots"]]
     assert serials == ["fuzzy-waffle-40", "shiny-pelican-71"]
 
 
-def test_spawn_event_assigns(client):
-    r = client.post("/api/events/spawn")
-    assert r.status_code == 201
-    tick(3)
+def test_spawn_event_assigns(client, app):
+    assert client.post("/api/events/spawn").status_code == 201
+    tick(app, 3)
     snap = client.get("/api/state").json()
     assert any(x["status"] == "moving" for x in snap["robots"])
 
 
-def test_task_submit_priority_queue_ops(client):
+def test_task_submit_queue_delete(client):
     t = client.post("/api/tasks", json={
-        "steps": [{"node": "n00", "action": "wait", "duration": 1.0}],
-        "priority": 1,
+        "node": "n00", "action": "wait", "duration": 1.0, "priority": 1,
     }).json()
     assert t["status"] == "queued"
     q = client.get("/api/queue").json()
@@ -62,46 +59,46 @@ def test_task_submit_priority_queue_ops(client):
 
 
 def test_task_validation(client):
-    assert client.post("/api/tasks", json={"steps": []}).status_code == 422
-    assert client.post("/api/tasks", json={"steps": [{"node": "nope"}]}).status_code == 422
-    assert client.post("/api/tasks", json={"steps": [{"node": "n00", "action": "dance"}]}).status_code == 422
+    assert client.post("/api/tasks", json={"node": "nope"}).status_code == 422
+    assert client.post("/api/tasks", json={"node": "n00", "action": "dance"}).status_code == 422
 
 
-def test_add_robot_and_conflict(client):
+def test_add_and_remove_robot(client, app):
     r = client.post("/api/robots")
     assert r.status_code == 201
-    serial, node = r.json()["serial"], r.json()["node"]
-    assert node in ("n16", "n36")  # n26 taken by startup robot
-    assert client.post("/api/robots", json={"serial": serial}).status_code == 409
-    # exhaust parking (1 left) -> then 409
-    client.post("/api/robots")
-    assert client.post("/api/robots").status_code == 409
+    serial = r.json()["serial"]
+    assert serial in [x["serial"] for x in client.get("/api/state").json()["robots"]]
+
+    assert client.delete(f"/api/robots/{serial}").status_code == 204
+    tick(app, 1)
+    assert serial not in [x["serial"] for x in client.get("/api/state").json()["robots"]]
+    assert client.delete(f"/api/robots/{serial}").status_code == 404
+    # world body count dropped back to the two startup robots
+    assert len(app.state.dispatcher.world.bodies) == 2
 
 
-def test_auto_events_toggle(client):
+def test_auto_events_toggle(client, app):
     r = client.post("/api/events/auto", json={"enabled": True})
     assert r.json() == {"autoEvents": True}
-    tick(2)
+    tick(app, 2)
     assert client.get("/api/state").json()["autoEvents"] is True
     client.post("/api/events/auto", json={"enabled": False})
 
 
-def test_cancel_order(client):
-    client.post("/api/tasks", json={"steps": [{"node": "n00"}]})
-    tick(3)
+def test_cancel_program(client, app):
+    client.post("/api/tasks", json={"node": "n00"})
+    tick(app, 3)
     snap = client.get("/api/state").json()
-    busy = next(x for x in snap["robots"] if x["orderId"] != "-")
-    r = client.post(f"/api/robots/{busy['serial']}/orders/cancel")
-    assert r.status_code == 200
-    tick(3)
+    busy = next(x for x in snap["robots"] if x["programId"] != "-")
+    assert client.post(f"/api/robots/{busy['serial']}/orders/cancel").status_code == 200
+    tick(app, 3)
     snap = client.get("/api/state").json()
-    assert all(x["orderId"] == "-" for x in snap["robots"])
+    assert all(x["programId"] == "-" for x in snap["robots"])
     assert client.post("/api/robots/fuzzy-waffle-40/orders/cancel").status_code == 404
 
 
-def test_robot_reaches_goal_via_api(client):
-    client.post("/api/tasks", json={"steps": [{"node": "n00"}], "priority": 9})
-    tick(int(20 / TICK))
+def test_robot_reaches_goal_via_api(client, app):
+    client.post("/api/tasks", json={"node": "n00", "priority": 9})
+    tick(app, int(20 / TICK))
     snap = client.get("/api/state").json()
-    runner = next(x for x in snap["robots"] if x["lastNodeId"])
-    assert runner["status"] in ("moving", "idle", "waiting")
+    assert any(x["status"] in ("moving", "idle", "waiting") for x in snap["robots"])

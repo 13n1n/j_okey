@@ -1,0 +1,77 @@
+"""Wire protocol between dispatcher and robots (MQTT, JSON, camelCase).
+
+Program: RPC-style flat execution plan — rotate, move forward, wait/grab/drop.
+grab and drop are simulated by the robot as timed dwells. An empty parts
+list cancels whatever the robot is doing.
+
+State: telemetry flowing back to the dispatcher.
+"""
+from __future__ import annotations
+
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, Field
+
+
+def _camel(s: str) -> str:
+    head, *rest = s.split("_")
+    return head + "".join(w.capitalize() for w in rest)
+
+
+class WireModel(BaseModel):
+    """Base: pythonic snake_case fields, camelCase on the wire."""
+
+    model_config = ConfigDict(alias_generator=_camel, populate_by_name=True)
+
+    def wire(self) -> dict:
+        return self.model_dump(by_alias=True, exclude_none=True)
+
+
+class Part(WireModel):
+    op: Literal["rotate", "move", "wait", "grab", "drop"]
+    deg: float | None = None  # rotate: signed degrees
+    meters: float | None = None  # move: forward distance
+    node: str | None = None  # move: target node id (snap + reporting)
+    seconds: float | None = None  # wait/grab/drop: dwell time
+
+
+class Program(WireModel):
+    program_id: str
+    priority: int = 0
+    serial_number: str = ""
+    parts: list[Part] = Field(default_factory=list)  # empty = cancel
+
+    def route(self) -> list[str]:
+        """Node ids of the move parts, in execution order."""
+        return [p.node for p in self.parts if p.op == "move" and p.node]
+
+    def dwell_part(self) -> Part | None:
+        """The trailing wait/grab/drop part, if any."""
+        if self.parts and self.parts[-1].op in ("wait", "grab", "drop"):
+            return self.parts[-1]
+        return None
+
+
+class AgvPosition(WireModel):
+    x: float
+    y: float
+    theta: float
+    map_id: str = "warehouse"
+    localized: bool = True
+
+
+class Error(WireModel):
+    error_type: str
+    error_description: str = ""
+    error_level: str = "WARNING"
+
+
+class State(WireModel):
+    serial_number: str
+    program_id: str = ""
+    part_index: int = 0
+    last_node_id: str = ""
+    agv_position: AgvPosition | None = None
+    driving: bool = False
+    waiting: bool = False  # a wait/grab/drop dwell is running
+    errors: list[Error] = Field(default_factory=list)

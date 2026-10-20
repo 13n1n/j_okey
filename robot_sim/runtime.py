@@ -12,7 +12,7 @@ import time
 
 from lib.agent import RobotAgent
 from lib.models import MapGraph
-from lib.vda5050 import Order, State
+from lib.rpc import Program, State
 from lib.world import Body, PhysicalWorld
 
 try:
@@ -30,7 +30,7 @@ class RobotRuntime:
         self.body = self.world.add_body(Body(init_x, init_y))
         nearest = min(self.map.nodes,
                       key=lambda n: (n.x - init_x) ** 2 + (n.y - init_y) ** 2)
-        self.agent = RobotAgent(serial, self.body, self._publish_state)
+        self.agent = RobotAgent(serial, self.body, self.map, self._publish_state)
         self.agent.set_last_known_node(nearest.id)
         self._lock = threading.Lock()
         self._host, self._port = mqtt_host, mqtt_port
@@ -65,20 +65,20 @@ class RobotRuntime:
             self._client.disconnect()
 
     def _on_connect(self, client, userdata, flags, reason_code, properties=None) -> None:
-        client.subscribe(f"uagv/{self.serial}/order", qos=1)
+        client.subscribe(f"uagv/{self.serial}/program", qos=1)
 
     def _on_message(self, client, userdata, msg) -> None:
-        self.on_wire_order(msg.payload)
+        self.on_wire_program(msg.payload)
 
     # --- wire ---------------------------------------------------------------
-    def on_wire_order(self, payload: bytes | str) -> None:
-        """Entry point for validated VDA5050 order JSON from the broker."""
+    def on_wire_program(self, payload: bytes | str) -> None:
+        """Entry point for validated Program JSON from the broker."""
         try:
-            order = Order.model_validate_json(payload)
+            program = Program.model_validate_json(payload)
         except Exception:
             return  # malformed wire data must never kill the callback thread
         with self._lock:
-            self.agent.receive_order(self.serial, order)
+            self.agent.receive_program(self.serial, program)
 
     def _publish_state(self, state: State) -> None:
         assert self._client is not None, "start() before ticking"

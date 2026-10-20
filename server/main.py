@@ -11,8 +11,8 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from server.api import router as api_router
+from server.dispatcher import Dispatcher
 from server.robots_factory import LocalRobotFactory, PodmanRobotFactory, RobotFactory
-from server.dispatcher import init_dispatcher
 from server.transport import MemoryTransport, MqttTransport, Transport
 from lib.models import MapGraph
 from lib.world import TICK
@@ -45,8 +45,8 @@ def create_app(map_file: str = "map/normal.json",
             transport.start()
         else:
             transport = MemoryTransport()
-        dispatcher = init_dispatcher(name or map_graph.name, map_graph, transport)
-        factory = (PodmanRobotFactory(map_graph, map_name=map_graph.name)
+        dispatcher = Dispatcher(name or map_graph.name, map_graph, transport)
+        factory = (PodmanRobotFactory(dispatcher, map_graph, map_name=map_graph.name)
                    if mode == "podman" else LocalRobotFactory(dispatcher))
         app.state.factory = factory
         app.state.dispatcher = dispatcher

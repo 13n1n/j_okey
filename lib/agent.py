@@ -1,26 +1,22 @@
-"""RobotAgent: the operational layer (VDA5050 order executor + drive policy).
+"""RobotAgent: the operational layer — RPC program executor + drive policy.
 
-Consumes Orders, steers its physical Body node-by-node (motion setpoints
-only — the world owns motion, walls and the 160 deg/s pivot), runs node
-actions (wait = timed dwell; pick/drop = instant, API-only for now) and
-emits VDA5050 State at 5 Hz. Works identically inside the local sim and the
-ROS2 node.
-
-Drive policy: face the target, then drive forward at a constant SPEED.
-Backward is a supported body primitive but never commanded here.
+Consumes a Program (flat parts: rotate / move / wait / grab / drop), steers
+its physical Body via motion setpoints only (the world owns motion, walls
+and the 160 deg/s pivot), and emits State at 5 Hz. grab and drop are timed
+dwells. Works identically inside the local sim and the ROS2 node.
 """
 from __future__ import annotations
 
 import math
 from collections.abc import Callable
 
-from .models import WAIT
-from .vda5050 import Action, ActionState, AgvPosition, Error, Order, OrderEdge, OrderNode, State
-from .world import Body, angle_diff
+from lib.models import MapGraph
+from lib.rpc import AgvPosition, Error, Program, State
+from lib.world import Body, angle_diff
 
 SPEED = 1.5  # m/s, constant, forward only
-ALIGNED = math.radians(2.0)  # heading tolerance before driving off
-REACH = 0.15  # m: node considered reached
+ALIGNED = math.radians(2.0)  # heading tolerance: rotate part considered done
+REACH = 0.15  # m: move part target considered reached
 STATE_PERIOD = 0.2  # s: state emission rate
 GRIND_LIMIT = 0.5  # s of pushing into a wall before flagging an error
 
@@ -31,110 +27,122 @@ ERROR = "error"
 
 
 class RobotAgent:
-    """Order executor. A node counts as passed the moment the body stands on it
-    (lastNodeId updates immediately); its actions run right after, dwelling if
-    the node carries a `wait`."""
-
-    def __init__(self, serial: str, body: Body, state_sink: Callable[[State], None]):
+    def __init__(self, serial: str, body: Body, map_graph: MapGraph,
+                 state_sink: Callable[[State], None]):
         self.serial = serial
         self.body = body
+        self.map = map_graph
         self._sink = state_sink
-        self._order: Order | None = None
-        self._node_index = 0  # next target = order.nodes[_node_index]
+        self._program: Program | None = None
+        self._part_index = 0
+        self._rotate_to: float | None = None  # target heading of the current rotate
+        self._blind_left: float | None = None  # move without node: meters left
         self._dwell = 0.0
-        self._action_states: list[ActionState] = []
         self._errors: list[Error] = []
         self._grind_time = 0.0
         self._state_timer = 0.0
         self._last_known_node = ""
 
-    # --- order intake -------------------------------------------------------
-    def receive_order(self, serial: str, order: Order) -> None:
+    # --- program intake -------------------------------------------------------
+    def receive_program(self, serial: str, program: Program) -> None:
         self._reset()
-        if order.nodes:  # empty order = cancel (VDA5050 convention)
-            self._order = order
+        if program.parts:  # empty parts = cancel
+            self._program = program
         self._sink(self.build_state())  # report acceptance/cancellation immediately
 
     def cancel(self) -> None:
         self._reset()
 
     def _reset(self) -> None:
-        self._order = None
-        self._action_states = []
-        self._errors = []
+        self._program = None
+        self._part_index = 0
+        self._rotate_to = None
+        self._blind_left = None
         self._dwell = 0.0
+        self._errors = []
         self._grind_time = 0.0
-        self._node_index = 0
 
     # --- simulation ----------------------------------------------------------
     def tick(self, dt: float) -> None:
         if self._dwell > 0.0:
-            self.body.command(0.0, self.body.heading)  # stop, keep facing
+            self.body.command(0.0, self.body.heading)
             self._track_grind(0.0)
             self._dwell -= dt
             if self._dwell <= 0.0:
-                self._after_actions()
-        elif self._order is not None:
-            self._drive(dt)
+                self._advance()
+        elif self._program is not None:
+            self._execute(dt)
         else:
-            self.body.command(0.0, self.body.heading)  # stop, keep facing
+            self.body.command(0.0, self.body.heading)
             self._track_grind(0.0)
         self._emit_state(dt)
 
-    def _drive(self, dt: float) -> None:
-        order = self._order
-        assert order is not None
-        while self._node_index < len(order.nodes):
-            node = order.nodes[self._node_index]
-            if not self._standing_on(node):
-                break
-            self._snap(node)
-            self._node_index += 1  # base node / already-visited: passed
-            if node.actions:
-                self._start_actions(node)
+    def _execute(self, dt: float) -> None:
+        program = self._program
+        assert program is not None
+        while self._part_index < len(program.parts) and self._program is not None:
+            part = program.parts[self._part_index]
+            if part.op == "rotate":
+                if not self._tick_rotate(part):
+                    return  # still pivoting
+            elif part.op == "move":
+                if not self._tick_move(dt):
+                    return  # still driving
+            else:  # wait / grab / drop — all are timed dwells
+                self._dwell = max(0.0, part.seconds or 0.0)
+                self.body.command(0.0, self.body.heading)
+                if self._dwell <= 0.0:
+                    self._advance()
                 return
-        if self._node_index >= len(order.nodes):
-            self._finish_order()
-            return
-        target = order.nodes[self._node_index].node_position
-        assert target is not None, "planner must set nodePosition on every node"
-        dx, dy = target.x - self.body.x, target.y - self.body.y
-        dist = math.hypot(dx, dy)
+
+    def _tick_rotate(self, part) -> bool:
+        if self._rotate_to is None:
+            self._rotate_to = (self.body.heading + math.radians(part.deg or 0.0)) % (2 * math.pi)
+        if abs(angle_diff(self._rotate_to, self.body.heading)) > ALIGNED:
+            self.body.command(0.0, self._rotate_to)
+            self._track_grind(0.0)
+            return False
+        self.body.heading = self._rotate_to  # snap to the exact target
+        self._rotate_to = None
+        self._advance()
+        return True
+
+    def _tick_move(self, dt: float) -> bool:
+        part = self._program.parts[self._part_index]  # type: ignore[union-attr]
+        if part.node:
+            try:
+                n = self.map.node(part.node)
+            except KeyError:
+                self._advance()  # unknown node: skip the part, don't brick
+                return True
+            dist = math.hypot(n.x - self.body.x, n.y - self.body.y)
+        else:  # blind move (no node id): dead-reckon the distance actually made good
+            if self._blind_left is None:
+                self._blind_left = part.meters or 0.0
+            self._blind_left -= abs(self.body.v) * dt
+            dist = self._blind_left
         if dist <= REACH:
-            node = order.nodes[self._node_index]
-            self._snap(node)
-            self._node_index += 1
-            if node.actions:
-                self._start_actions(node)
-            elif self._node_index >= len(order.nodes):
-                self._finish_order()
-            return
-        bearing = math.atan2(dy, dx)
-        if abs(angle_diff(bearing, self.body.heading)) > ALIGNED:
-            self.body.command(0.0, bearing)  # pivot in place at the world's rate
-        else:
-            self.body.command(SPEED, bearing)  # constant forward speed, no easing
+            if part.node:
+                n = self.map.node(part.node)
+                self.body.x, self.body.y = n.x, n.y
+                self.body.v = self.body.desired_v = 0.0
+                self._last_known_node = part.node
+            self._blind_left = None
+            self._advance()
+            return True
+        self.body.command(SPEED, self.body.heading)  # strictly forward
         self._track_grind(dt)
+        return False
 
-    def _snap(self, node: OrderNode) -> None:
-        if node.node_position is not None:
-            self.body.x, self.body.y = node.node_position.x, node.node_position.y
-            self.body.v = self.body.desired_v = 0.0  # rest exactly on the node
+    def _advance(self) -> None:
+        assert self._program is not None
+        self._part_index += 1
+        if self._part_index >= len(self._program.parts):
+            self._program = None
+            self.body.command(0.0, self.body.heading)
 
-    def _finish_order(self) -> None:
-        if self._order is not None and self._node_index > 0:
-            self._last_known_node = self._order.nodes[self._node_index - 1].node_id
-        self._order = None
-        self.body.command(0.0, self.body.heading)  # stop, keep facing
-
-    def _standing_on(self, node: OrderNode) -> bool:
-        pos = node.node_position
-        if pos is None:
-            return True  # positional-less node: treat as passed
-        return math.hypot(pos.x - self.body.x, pos.y - self.body.y) <= REACH
-
+    # --- wall grind ------------------------------------------------------------
     def _track_grind(self, dt: float) -> None:
-        """Pushing into a wall while driven: raise wallCollision after GRIND_LIMIT."""
         driving = abs(self.body.desired_v) > 0.05
         if self.body.contacts and driving:
             self._grind_time += dt
@@ -149,77 +157,34 @@ class RobotAgent:
         elif self._grind_time == 0.0 and has:
             self._errors = [e for e in self._errors if e.error_type != "wallCollision"]
 
-    # --- actions ----------------------------------------------------------------
-    def _start_actions(self, node: OrderNode) -> None:
-        self.body.command(0.0, self.body.heading)  # stop, keep facing
-        for a in node.actions:
-            self._action_states.append(ActionState(
-                action_id=a.action_id, action_type=a.action_type, action_status="RUNNING"))
-        self._dwell = self._wait_duration(node.actions)
-        if self._dwell <= 0.0:
-            self._after_actions()
-
-    @staticmethod
-    def _wait_duration(actions: list[Action]) -> float:
-        for a in actions:
-            if a.action_type == WAIT:
-                for p in a.action_parameters:
-                    if p.key == "duration":
-                        return max(0.0, float(p.value))
-        return 0.0
-
-    def _after_actions(self) -> None:
-        for s in self._action_states:
-            s.action_status = "FINISHED"
-        self._action_states = []
-        if self._order is not None and self._node_index >= len(self._order.nodes):
-            self._finish_order()
-
     # --- state ----------------------------------------------------------------
     def status(self) -> str:
         if self._errors:
             return ERROR
-        if any(s.action_status == "RUNNING" for s in self._action_states):
+        if self._dwell > 0.0:
             return WAITING
-        if self._order is not None:
+        if self._program is not None:
             return MOVING
         return IDLE
 
     @property
     def last_node_id(self) -> str:
-        if self._order is not None and self._node_index > 0:
-            return self._order.nodes[self._node_index - 1].node_id
-        return self._order.nodes[0].node_id if self._order else self._last_known_node
+        return self._last_known_node
 
     def set_last_known_node(self, node_id: str) -> None:
         self._last_known_node = node_id
 
     def build_state(self) -> State:
-        order = self._order
-        remaining_nodes: list[OrderNode] = order.nodes[self._node_index:] if order else []
-        remaining_edges: list[OrderEdge] = (
-            [e for e in order.edges if e.sequence_id >= order.nodes[self._node_index].sequence_id]
-            if order and self._node_index < len(order.nodes) else [])
-        last_edge = ""
-        if order and self._node_index > 0:
-            passed = [e for e in order.edges
-                      if e.end_node_id == order.nodes[self._node_index - 1].node_id]
-            last_edge = passed[-1].edge_id if passed else ""
         return State(
             serial_number=self.serial,
-            order_id=order.order_id if order else "",
-            order_update_id=order.order_update_id if order else 0,
-            last_node_id=self.last_node_id,
-            last_edge_id=last_edge,
-            node_states=remaining_nodes,
-            edge_states=remaining_edges,
-            action_states=[s.model_copy() for s in self._action_states],
+            program_id=self._program.program_id if self._program else "",
+            part_index=self._part_index,
+            last_node_id=self._last_known_node,
             agv_position=AgvPosition(
                 x=round(self.body.x, 4), y=round(self.body.y, 4),
                 theta=round(self.body.heading, 4)),
-            driving=bool(order) and self._dwell <= 0.0,
-            paused=False,
-            operating_mode="AUTOMATIC",
+            driving=(self._program is not None and self._dwell <= 0.0),
+            waiting=self._dwell > 0.0,
             errors=[e.model_copy() for e in self._errors],
         )
 
