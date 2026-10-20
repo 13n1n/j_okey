@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>j_okey warehouse</title>
 <link rel="stylesheet" href="/static/style.css">
+<link rel="stylesheet" href="/static/vendor/xterm.min.css">
 </head>
 <body>
 <header>
@@ -16,6 +17,7 @@
   <nav id="tabs">
     <button data-tab="map" class="active">map</button>
     <button data-tab="system">system</button>
+    <button data-tab="console">console</button>
   </nav>
   <div id="tab-body">
   <section id="map-pane" class="tab-pane">
@@ -37,15 +39,30 @@
       telemetry - podman data only.
     </div>
   </section>
+  <section id="console-pane" class="tab-pane" hidden>
+    <div id="term-host"></div>
+    <div id="term-tabs">
+      <span id="term-tabs-spacer"></span>
+      <button id="new-term" title="new terminal">+</button>
+    </div>
+  </section>
   </div>
   <aside id="side">
     <div id="fleet-view">
       <h2>Fleet</h2>
+      <div id="queue-line">queued tasks: <b id="queue-count">0</b></div>
+      <div id="events-row" class="events">
+        <button id="spawn-event">spawn event</button>
+        <button id="toggle-events" class="primary">play events</button>
+      </div>
       <table id="fleet-table">
         <thead><tr><th>robot</th><th>status</th><th>order</th><th>goal</th><th>errors</th></tr></thead>
         <tbody></tbody>
       </table>
       <button id="add-robot" class="primary">Add robot</button>
+      <div class="map-row">map:
+        <select id="map-select"></select>
+      </div>
     </div>
     <div id="inspector" hidden>
       <h2 id="insp-name"></h2>
@@ -77,6 +94,8 @@
     </div>
   </aside>
 </main>
+<script src="/static/vendor/xterm.min.js"></script>
+<script src="/static/vendor/addon-fit.min.js"></script>
 <script src="/static/app.js"></script>
 </body>
 </html>

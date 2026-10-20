@@ -14,6 +14,14 @@ class RobotEntry:
         self.order_id: str = ""
         self.collided_until = 0.0
         self.in_contact = False
+        self.mission: int | None = None   # mission id while reserved by director
+        self.idle_since: float | None = None
+        self.parked = False
+        self.offline_blocked = False      # node block armed for this offline episode
+        self.route: list[str] | None = None
+        self.route_purpose: str = ""      # mission | wander | park
+        self.route_meta: dict = {}
+        self.wait_since: float | None = None
 
     def update_state(self, state: dict, now: float) -> None:
         self.state = state

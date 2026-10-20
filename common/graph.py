@@ -143,6 +143,26 @@ class WarehouseGraph:
         b = self.bounds
         return b["x0"] <= x <= b["x1"] and b["y0"] <= y <= b["y1"]
 
+    def classify(self) -> dict[str, str]:
+        """node -> junction (deg>=3, has branches) | corridor (deg 2) |
+        deadend (deg 1). Corridor passing needs junctions; deadends queue."""
+        return {n: ("junction" if d >= 3 else "corridor" if d == 2 else "deadend")
+                for n, d in ((n, self.degree(n)) for n in self.nodes)}
+
+    def corridor_exit(self, start: str, prev: str) -> str | None:
+        """Walk a degree-2 chain from start (entered from prev) and return
+        the first junction/dead-end node beyond it, or None if start is
+        already a junction."""
+        if self.degree(start) >= 3:
+            return None
+        node, back = start, prev
+        while self.degree(node) == 2:
+            nxt = next(x for x in self.adj[node] if x != back)
+            if self.degree(nxt) != 2:
+                return nxt
+            node, back = nxt, node
+        return None
+
 
 def orthogonal_return_path(x: float, y: float, px: float, py: float) -> list[tuple[float, float]]:
     """Minimal orthogonal (Manhattan, x-then-y) path from (x,y) to projected point (px,py)."""

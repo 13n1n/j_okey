@@ -25,31 +25,34 @@ python3 -m pytest
 
 ## What you get
 
-- **Map** (`map/*.json`): walls + navigation nodes + allowed edges (two maps:
-  `normal` and `hardcore`). Node types: `path`, `target`, `parking`.
+- **Maps** (`map/*.json`): walls + navigation nodes + allowed edges -
+  `normal`, `hardcore` (stress test) and `archive` (tape storage scenario:
+  10 shelves, 3 recorders; switch via the GUI dropdown, it wipes the fleet
+  and files and spawns a fresh robot).
 - **Robot simulator** (`robot_sim/`): ROS 2 node with differential-drive-ish
-  kinematics: rotates at 45 deg/s, drives 0.6 m/s, follows order polylines,
+  kinematics: rotates at 90 deg/s, drives 1.2 m/s, follows order polylines,
   reports pose/status, accepts orders, instant actions and `cmd_vel`.
   Minimal physics: wall or robot contact = stop + error report.
 - **VDA5050 bridge** (`vda_bridge/`): ROS 2 node pairing each robot with the
   MQTT broker (`uagv/v2.0/...` topics, JSON payloads, Last Will for
   offline detection).
-- **Orchestrator** (`orchestrator/`): master control. Dark-workshop mode
-  (random far targets keep all robots moving), BFS routing with node/edge
-  reservations so routes never overlap, blocks the graph around stuck/offline
-  robots, collision watch (proximity -> both stop, one backs off), order rate
-  limiting, robot lifecycle (spawn on free parking / kill + task wipe).
-- **GUI** (`gui/`): FastAPI + WebSockets + Canvas. Tabs: **map** (live map
-  with coordinate axes; robots are eyeballs whose pupil points along
-  heading; click a robot or table row to select) and **system** (all
-  containers: pod/state/uptime from podman + CPU/MEM of each application
-  process and the 1 CPU / 128 MB robot limits). Inspector: manual
-  teleoperation with W/S/A/D keys (hold to drive, 0.5 s quantum per press),
-  stop/resume, fault injection, remove (with task-wipe warning). No
-  selection: fleet table (active / idle / with task / manual / stuck /
-  offline) and an Add-robot button with funny unique names. Updates are
-  seamless: 10 Hz WebSocket snapshots, canvas redraw per frame, no page
-  reloads.
+- **Orchestrator** (`orchestrator/`): master control. Dark-workshop mode on
+  the archive map, BFS routing with sliding claim windows (2-leg, renewed
+  as robots advance, released behind) so robots work in parallel, yield at
+  contested nodes and reroute via junction branches instead of blocking on
+  full-route locks; blocks the graph around stuck robots, collision watch,
+  order rate limiting, robot lifecycle, idle->park after 5 s, and a **tape
+  archive engine** (see docs/storage.md): console file ops become robot
+  fetch/return missions.
+- **GUI** (`gui/`): FastAPI + WebSockets + Canvas at 40 Hz. Tabs: **map**
+  (coordinate axes; robots are eyeballs whose pupil points along heading;
+  shelves show tape counts; click a robot or table row to select),
+  **system** (all containers: pod/state/uptime from podman + CPU/MEM of
+  each application process and the 1 CPU / 128 MB robot limits) and
+  **console** (multi-terminal tape console, see docs/storage.md). Fleet
+  view: queue count, spawn event / play-pause, Add robot (funny unique
+  names), maps dropdown. Inspector: W/S/A/D manual teleoperation (hold to
+  drive), stop/resume, fault injection, remove (with task-wipe warning).
 
 ## Layout
 
@@ -69,6 +72,7 @@ python3 -m pytest
 - [docs/architecture.md](docs/architecture.md) - pods, networks, data flow
 - [docs/vda5050.md](docs/vda5050.md) - implemented VDA5050 subset + deviations
 - [docs/ros2-interface.md](docs/ros2-interface.md) - ROS 2 topics, params, no-colcon trick
+- [docs/storage.md](docs/storage.md) - tape archive, console, queue mode, events
 - [docs/running.md](docs/running.md) - running, tests, troubleshooting
 - [docs/limitations.md](docs/limitations.md) - what is intentionally missing
 

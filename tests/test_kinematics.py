@@ -36,11 +36,11 @@ def test_order_drives_through_waypoints(graph):
     assert r.last_node_id == "c"
 
 
-def test_rotation_is_capped_at_45deg_per_s(graph):
+def test_rotation_is_capped_at_90deg_per_s(graph):
     r = RobotLogic(graph, 1.0, 1.0, theta=0.0)
     r.manual_drive("left", 0.5)
     r.tick(0.5)
-    assert math.isclose(r.theta, math.pi / 8, abs_tol=1e-6)  # 45 deg/s * 0.5 s
+    assert math.isclose(r.theta, math.pi / 4, abs_tol=1e-6)  # 90 deg/s * 0.5 s
 
 
 def test_manual_quantum_and_mode(graph):
@@ -48,16 +48,16 @@ def test_manual_quantum_and_mode(graph):
     r.manual_drive("forward", 0.5)
     assert r.state == MANUAL and r.operating_mode == "MANUAL"
     run(r, 1.0)
-    assert math.isclose(r.x, 1.0 + 0.6 * 0.5, abs_tol=1e-6)
+    assert math.isclose(r.x, 1.0 + 1.2 * 0.5, abs_tol=1e-6)
     assert r.state == IDLE
 
 
 def test_manual_backward_offroad_then_resume_returns_to_edge(graph):
     r = RobotLogic(graph, 3.0, 1.0)  # on edge a-b
-    r.manual_drive("left", 2.0)      # face +y (90 deg at 45 deg/s)
-    run(r, 2.0)
+    r.manual_drive("left", 1.0)      # face +y (90 deg at 90 deg/s)
+    run(r, 1.0)
     assert math.isclose(r.theta, math.pi / 2, abs_tol=1e-6)
-    r.manual_drive("backward", 1.0)
+    r.manual_drive("backward", 0.5)
     run(r, 1.0)
     assert r.y < 1.0 - 0.5  # offroad
     r.resume()

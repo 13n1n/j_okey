@@ -121,6 +121,18 @@ def apply_command(cmd: dict) -> tuple[str, dict] | None:
         if name:
             return "control", {"type": "removeRobot", "name": name}
         return None
+    if ctype in ("changeMap",):
+        name = cmd.get("map", "")
+        if name:
+            return "control", {"type": "changeMap", "map": name}
+        return None
+    if ctype in ("spawnEvent", "toggleEvents"):
+        return "control", {"type": ctype}
+    if ctype == "console":
+        term, line = str(cmd.get("term", "")), str(cmd.get("cmd", ""))
+        if term and line:
+            return "console", {"term": term, "cmd": line}
+        return None
     robot = cmd.get("name", "")
     if not robot:
         return None

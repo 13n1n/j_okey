@@ -10,9 +10,9 @@ import math
 
 from common.graph import WarehouseGraph, orthogonal_return_path
 
-LIN_SPEED = 0.6          # m/s
-ROT_SPEED = math.pi / 4  # 45 deg/s
-WAYPOINT_EPS = 0.05      # m
+LIN_SPEED = 1.2          # m/s
+ROT_SPEED = math.pi / 2  # 90 deg/s
+WAYPOINT_EPS = 0.06      # m
 ANGLE_EPS = 0.03         # rad
 
 IDLE = "idle"
@@ -131,6 +131,9 @@ class RobotLogic:
                 events.append("returned_to_path")
             return events
         tx, ty = self.waypoints[0]
+        if math.hypot(tx - self.x, ty - self.y) < WAYPOINT_EPS:
+            self._pop_waypoint(events)
+            return events
         want = math.atan2(ty - self.y, tx - self.x)
         err = (want - self.theta + math.pi) % (2 * math.pi) - math.pi
         if abs(err) > ANGLE_EPS:

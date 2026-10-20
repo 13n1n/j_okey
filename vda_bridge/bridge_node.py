@@ -25,7 +25,7 @@ sys.path.insert(0, "/app")
 from common.procstats import ProcStatsSampler
 from common.vda5050 import msgs
 
-STATE_HZ = 2.0
+STATE_HZ = 10.0
 TELEMETRY_TOPIC = "j_okey/telemetry/"
 
 

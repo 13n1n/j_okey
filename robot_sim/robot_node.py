@@ -55,7 +55,7 @@ class RobotNode(Node):
         self.create_subscription(Twist, f"{topic_ns}/cmd_vel", self.on_cmd_vel, qos)
         self.create_timer(TICK, self.step)
         self.create_timer(0.1, self.publish_pose)
-        self.create_timer(0.2, self.publish_status)
+        self.create_timer(0.1, self.publish_status)  # 10 Hz: smooth GUI source
         self.proc = ProcStatsSampler(1.0)  # .latest lands in status JSON
         self.proc.start()
         self.get_logger().info(f"robot sim '{name}' online at "

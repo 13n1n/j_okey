@@ -26,11 +26,14 @@ from common.procstats import ProcStatsSampler
 from common.vda5050 import msgs
 from gui import state
 
-PUSH_HZ = 10.0
+PUSH_HZ = 40.0
 CONTROL_TOPIC = "j_okey/control"
 WORLD_TOPIC = "j_okey/world"
 FLEET_TOPIC = "j_okey/fleet"
+SYSTEM_TOPIC = "j_okey/system"
 TELEMETRY_TOPIC = "j_okey/telemetry/+"
+CONSOLE_IN = "j_okey/console/in"
+CONSOLE_OUT = "j_okey/console/out"
 PODMAN_URL = os.environ.get("PODMAN_URL", "unix:///run/podman/podman.sock")
 
 
@@ -44,6 +47,9 @@ class Hub:
         self.telemetry: dict[str, dict] = {}
         self.podman_containers: list[dict] = []
         self.podman_pods: list[dict] = []
+        self.system_info: dict = {}
+        self.terminals: dict[str, dict] = {}
+        self.map_name = ""
         self.mq = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id="gui-server")
         self.mq.on_connect = self._on_connect
         self.mq.on_message = self._on_message
@@ -84,9 +90,19 @@ class Hub:
     def _on_connect(self, client, userdata, flags, reason_code, *args):
         client.subscribe(WORLD_TOPIC, qos=1)
         client.subscribe(FLEET_TOPIC, qos=0)
+        client.subscribe(SYSTEM_TOPIC, qos=0)
+        client.subscribe(CONSOLE_OUT, qos=0)
         client.subscribe(msgs.topics_for("+")["state"], qos=0)
         client.subscribe(f"{msgs.INTERFACE}/{msgs.TOPIC_VERSION}/{msgs.MANUFACTURER}/+/connection", qos=1)
         client.subscribe(TELEMETRY_TOPIC, qos=0)
+
+    def _purge_fleet_view(self) -> None:
+        """Drop ghosts: robots from the previous map keep their last state forever."""
+        self.states.clear()
+        self.connections.clear()
+        self.fleet = []
+        for k in [k for k in self.telemetry if k.endswith(("-sim", "-bridge"))]:
+            del self.telemetry[k]
 
     def _on_message(self, client, userdata, m):
         try:
@@ -95,9 +111,26 @@ class Hub:
             return
         with self.lock:
             if m.topic == WORLD_TOPIC:
+                wmap = data.get("map", "")
+                if wmap and wmap != self.map_name:
+                    self.map_name = wmap
+                    self._purge_fleet_view()
                 self.world = data
             elif m.topic == FLEET_TOPIC:
                 self.fleet = data
+            elif m.topic == SYSTEM_TOPIC:
+                smap = data.get("map", "")
+                if smap and smap != self.map_name:
+                    self.map_name = smap
+                    self._purge_fleet_view()
+                self.system_info = data
+            elif m.topic == CONSOLE_OUT:
+                term = data.get("term", "")
+                if term:
+                    buf = self.terminals.setdefault(term, {"lines": [], "state": "idle"})
+                    buf["lines"].extend(data.get("lines", []))
+                    buf["state"] = data.get("state", "idle")
+                    buf["lines"] = buf["lines"][-400:]
             elif m.topic.startswith("j_okey/telemetry/"):
                 self.telemetry[m.topic.rsplit("/", 1)[1]] = data
             elif m.topic.endswith("/connection"):
@@ -116,11 +149,16 @@ class Hub:
             telemetry = dict(self.telemetry)
             containers = list(self.podman_containers)
             pods = [p["name"] for p in self.podman_pods]
+            system_info = dict(self.system_info)
+            terminals = {t: {"lines": v["lines"][-400:], "state": v["state"]}
+                         for t, v in self.terminals.items()}
         return state.snapshot(world, fleet, robots, connections) | {
             "system": {
                 "containers": state.system_rows(containers, telemetry, time.time()),
                 "pods": pods,
             },
+            "storage": system_info,
+            "console": terminals,
         }
 
     def world_json(self) -> str:
@@ -134,6 +172,8 @@ class Hub:
         kind, payload = mapped
         if kind == "control":
             self.mq.publish(CONTROL_TOPIC, json.dumps(payload), qos=1)
+        elif kind == "console":
+            self.mq.publish(CONSOLE_IN, json.dumps(payload), qos=1)
         else:
             self.mq.publish(msgs.topics_for(cmd["name"])["instantActions"],
                             json.dumps(payload), qos=0)

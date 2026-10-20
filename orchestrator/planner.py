@@ -78,3 +78,78 @@ def far_targets(graph: WarehouseGraph, start: str, min_ratio: float = 0.5) -> li
     cuts = graph.cut_vertices()
     return [n for n, d in dist.items()
             if d >= max(3, math.floor(dmax * min_ratio)) and n not in cuts]
+
+
+# --- sliding claim windows (parallel movement, corridor-safe) -------------
+
+CLAIM_TTL = 15.0
+WINDOW_LEGS = 2
+REPLAN_AFTER = 10.0
+DROP_AFTER = 25.0
+
+
+def window_free(res: Reservations, route: list[str], pos: int, owner: str,
+                now: float, size: int = WINDOW_LEGS) -> int:
+    """How many legs ahead of route[pos] are claimable right now (0..size).
+    A leg = next node + the edge into it. Never claims others' holds."""
+    free = 0
+    for i in range(pos + 1, min(pos + 1 + size, len(route))):
+        node_key = ("node", route[i])
+        edge_key = ("edge", frozenset((route[i - 1], route[i])))
+        holder_n = res.locks.get(node_key)
+        holder_e = res.locks.get(edge_key)
+        if ((holder_n and holder_n[0] != owner and holder_n[1] >= now) or
+                (holder_e and holder_e[0] != owner and holder_e[1] >= now)):
+            break
+        free = i - pos
+    return free
+
+
+def claim_window(res: Reservations, route: list[str], pos: int, owner: str,
+                 now: float, size: int = WINDOW_LEGS) -> int:
+    """Claim the longest free prefix of the next `size` legs; returns legs
+    claimed (0 = contested, robot must wait or reroute)."""
+    free = window_free(res, route, pos, owner, now, size)
+    for i in range(pos + 1, pos + 1 + free):
+        res.acquire(("node", route[i]), owner, now, ttl=CLAIM_TTL)
+        res.acquire(("edge", frozenset((route[i - 1], route[i]))), owner, now,
+                    ttl=CLAIM_TTL)
+    return free
+
+
+def release_behind(res: Reservations, route: list[str], pos: int, owner: str) -> None:
+    """Free nodes/edges the robot has already passed (index <= pos)."""
+    for i in range(0, pos + 1):
+        cur = res.locks.get(("node", route[i]))
+        if cur and cur[0] == owner:
+            del res.locks[("node", route[i])]
+        if i > 0:
+            ekey = ("edge", frozenset((route[i - 1], route[i])))
+            ce = res.locks.get(ekey)
+            if ce and ce[0] == owner:
+                del res.locks[ekey]
+
+
+def reroute(res: Reservations, graph: WarehouseGraph, route: list[str], pos: int,
+            owner: str, now: float) -> list[str] | None:
+    """BFS from route[pos] to the route goal avoiding others' claims.
+    Keeps the original destination; None if no way through yet."""
+    goal = route[-1]
+    blocked_nodes, blocked_edges = res.blocked_for(owner, now)
+    blocked_nodes.discard(route[pos])
+    new = graph.bfs_path(route[pos], goal, blocked_nodes, blocked_edges)
+    return new if new else None
+
+
+def corridor_contested(res: Reservations, graph: WarehouseGraph, route: list[str],
+                       pos: int, owner: str, now: float) -> bool:
+    """True if the next leg enters a corridor chain whose exit junction is
+    held by someone else - reroute via a branch BEFORE committing to it."""
+    nxt = route[pos + 1] if pos + 1 < len(route) else None
+    if nxt is None or graph.degree(nxt) >= 3 or graph.degree(nxt) == 1:
+        return False
+    exit_node = graph.corridor_exit(nxt, route[pos])
+    if exit_node is None:
+        return False
+    held = res.locks.get(("node", exit_node))
+    return bool(held and held[0] != owner and held[1] >= now)

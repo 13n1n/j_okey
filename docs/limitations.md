@@ -12,8 +12,15 @@
 - **VDA5050 subset**: see docs/vda5050.md - no factsheet, zones, order
   stitching, visualization, real localization.
 - **GUI** needs the browser tab focused for WASD keys; canvas is 2D and
-  click-only (no pan/zoom). Snapshots push the full robot list at 10 Hz -
+  click-only (no pan/zoom). Snapshots push the full robot list at 40 Hz -
   fine for a demo fleet, would need deltas in the hundreds.
+- **Tape archive**: one op at a time per terminal is not enforced (two
+  terminals can race for the same tape; the mount guard serializes swaps
+  but interleavings may surface "no such file" mid-race). Tapes are
+  returned to their home shelf or the first shelf with a free slot.
+  Prefilled files are random slices of the built-in docs, not real content.
+- **Queue mode**: ops require a robot delivery even when trivial; with zero
+  robots online the queue grows unboundedly and consoles sleep forever.
 - **System tab**: mosquitto has no python telemetry (podman data only);
   process CPU% is a 1 Hz sample and can read 0.0 for bursty-but-idle
   components (e.g. the orchestrator between planning ticks); container

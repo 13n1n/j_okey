@@ -22,7 +22,7 @@ in ROS topic names - names are sanitized (`sleepy-teapot-42` ->
 
 - ROS side: publishes `cmd_order`/`cmd_action`, subscribes `status`.
 - MQTT side: VDA5050 order/instantActions -> ROS commands; ROS status ->
-  `state` message (2 Hz); connect publishes ONLINE, Last Will publishes
+  `state` message (10 Hz); connect publishes ONLINE, Last Will publishes
   OFFLINE (retained, QoS 1).
 
 ## Why no colcon

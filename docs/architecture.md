@@ -32,27 +32,35 @@ podman network "j_okey" (bridge, DNS)
                 orders / instantActions (MQTT, QoS0)
  orchestrator ----------------------------------------> every robot bridge
        ^                                                  |
-       | state @2Hz, connection w/ LWT (QoS0/QoS1)        v (ROS topic, pod-local DDS)
+       | state @10Hz, connection w/ LWT (QoS0/QoS1)        v (ROS topic, pod-local DDS)
        ------------------------------------------------ robot bridge -> robot sim
 ```
 
-- `state` messages drive the fleet table, positions on the canvas and
+- `state` messages (10 Hz per robot) drive the fleet table, positions on the canvas and
   staleness detection (no state for 3 s -> offline).
 - `connection` Last Will fires `OFFLINE` when a robot pod dies - the
   orchestrator keeps the last node blocked and stops assigning work.
 - The GUI server holds the only browser-facing MQTT client: browsers get
-  curated JSON snapshots over `/ws` at 10 Hz (world object only when it
+  curated JSON snapshots over `/ws` at 40 Hz (world object only when it
   changes) and send control commands back over the same socket, which the
   server maps 1:1 onto MQTT topics. No page reloads, no DOM re-mounts.
 
-## Business logic (orchestrator, 1 Hz loop)
+## Business logic (orchestrator, 5 Hz loop)
 
-1. sweep expired reservations, mark stale robots offline
-2. stuck robots: block their last node for everyone, cancel their task
+1. sweep expired claims, mark stale robots offline
+2. stuck robots: drop routes, cancel tasks (their standing claim lapses)
 3. collision watch: pairwise distance < 1 m -> stop both, loser idles 10 s
-4. dark workshop: every idle AUTOMATIC robot gets an order to a random far
-   node (hop distance >= 50% of eccentricity, articulation points excluded,
-   parking spots excluded), path locked via node/edge reservations
+4. route follower: every robot holds a sliding **claim window** (2 legs,
+   node + edge, TTL 15 s) renewed as it advances and released behind it;
+   contested windows reroute via junction branches (BFS around claims);
+   before entering a corridor chain the far junction is peeked - if it is
+   claimed, the robot ducks via a branch instead of getting stuck inside;
+   standing robots renew a 5 s claim on their node so nobody routes through
+5. mission director: fetch/return/deliver phases at stations (0.5-1 s
+   handling each), closest idle robot by BFS, oldest-used free recorder
+   (skipping recorders with fetches in flight)
+6. dark workshop on the archive map: idle couriers wander to random far
+   nodes (stations excluded); idle robots park after 5 s elsewhere
 
 ## Resource limits
 
