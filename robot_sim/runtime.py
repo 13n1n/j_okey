@@ -10,10 +10,10 @@ import json
 import threading
 import time
 
-from sim.agent import RobotAgent
-from sim.models import MapGraph
-from sim.vda5050 import Order, State
-from sim.world import Body, PhysicalWorld
+from lib.agent import RobotAgent
+from lib.models import MapGraph
+from lib.vda5050 import Order, State
+from lib.world import Body, PhysicalWorld
 
 try:
     import paho.mqtt.client as mqtt  # only needed for real deployments

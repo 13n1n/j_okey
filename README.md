@@ -9,7 +9,7 @@ prioritized task queue; v0.1 assigns **one order at a time across the fleet**
 
 ```bash
 python3 -m venv .venv && .venv/bin/pip install fastapi "uvicorn[standard]" \
-    "pydantic>=2,<3" "paho-mqtt>=2.1,<3" pytest httpx
+    "pydantic>=2,<3" "paho-mqtt>=2.1,<3" python-singleton-metaclasses pytest httpx
 .venv/bin/python -m uvicorn server.main:app --port 8501
 xdg-open http://localhost:8501
 ```
@@ -36,20 +36,25 @@ No sidecars. Teardown: `./deploy/teardown.sh`.
 ## Architecture
 
 ```
-sim/                     shared domain (pure python + pydantic, no FastAPI)
-├── models.py            MapGraph/Node/Edge (map/*.json), Task, TaskStep
+lib/                     shared domain (pure python + pydantic, no FastAPI) —
+│                        used by BOTH the web server and the ROS2 robot nodes
+├── models.py            MapGraph/Node/Edge (map/*.json), Task (comparable:
+│                        __lt__ = priority desc, FIFO within priority)
 ├── vda5050.py           Order, OrderNode/Edge, Action, State (camelCase wire)
 ├── graph.py             adjacency + Dijkstra
 ├── world.py             deterministic physics: fixed dt, non-holonomic body
 │                        (forward/backward only, 1.5 m/s, infinite accel),
 │                        160 deg/s pivot, inelastic infinite-mass border
 │                        walls (slide, never bounce), 1 m node-to-wall margin
-├── agent.py             RobotAgent: VDA5050 order executor + drive policy,
-│                        wait/pick/drop actions, 5 Hz State emission
-├── transport.py         Transport ABC — MemoryTransport | MqttTransport
-└── dispatcher.py        singleton: fleet, priority queue (-priority, FIFO),
-                         serial assignment, fleet view built only from States
+└── agent.py             RobotAgent: VDA5050 order executor + drive policy,
+                         wait/pick/drop actions, 5 Hz State emission
 server/
+├── dispatcher.py        the dispatcher, part of the web server:
+│                        metaclass=PyMemoized singleton (keyed on name),
+│                        queue.PriorityQueue of comparable Tasks with lazy
+│                         deletion, serial assignment, fleet view built only
+│                         from incoming States
+├── transport.py         Transport ABC — MemoryTransport | MqttTransport
 ├── main.py              app factory + lifespan (30 Hz sim clock in local mode)
 ├── api.py               REST routes (thin)
 ├── robots_factory.py    LocalRobotFactory | PodmanRobotFactory (SIM_MODE env)
@@ -72,7 +77,6 @@ indistinguishable to it. Robots without a state for 2 s count as `offline`.
 | `GET /api/state` | fleet snapshot: robots, routes, action nodes, queue count |
 | `GET /api/queue` | queued tasks in dispatch order |
 | `POST /api/tasks` | submit `{steps: [{node, action?, duration?}], priority}` |
-| `PATCH /api/queue/{id}` | reprioritize `{priority}` |
 | `DELETE /api/queue/{id}` | drop a queued task |
 | `GET /api/tasks` | task history |
 | `POST /api/events/spawn` | queue a random task (random priority 0–3, 40% with an action) |

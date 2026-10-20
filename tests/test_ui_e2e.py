@@ -1,4 +1,6 @@
 """Browser-level check of the full pipeline UI (canvas, AJAX, buttons)."""
+import uuid
+
 import pytest
 
 pytest.importorskip("playwright.sync_api")
@@ -14,7 +16,7 @@ def base_url():
     import threading
 
     import uvicorn
-    app = create_app(sim_mode="local")
+    app = create_app(sim_mode="local", name=f"e2e-{uuid.uuid4().hex[:6]}")
     config = uvicorn.Config(app, host="127.0.0.1", port=0, log_level="warning")
     server = uvicorn.Server(config)
     thread = threading.Thread(target=server.run, daemon=True)

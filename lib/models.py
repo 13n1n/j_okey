@@ -1,11 +1,12 @@
 """Pydantic domain models: warehouse map and dispatcher tasks."""
-from __future__ import annotations
-
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator
+
+from .vda5050 import NodePosition
 
 
 class Bounds(BaseModel):
@@ -19,7 +20,11 @@ class Node(BaseModel):
     id: str
     x: float
     y: float
-    type: str = "path"  # path | target | parking
+    type: Literal["path", "target", "parking"] = "path"
+
+    @property
+    def position(self):
+        return NodePosition(x=self.x, y=self.y)
 
 
 def _edges_from_pairs(v: object) -> object:
@@ -32,9 +37,6 @@ def _edges_from_pairs(v: object) -> object:
 class Edge(BaseModel):
     start: str
     end: str
-
-    def pair(self) -> tuple[str, str]:
-        return self.start, self.end
 
 
 class MapGraph(BaseModel):
@@ -85,11 +87,13 @@ class TaskStep(BaseModel):
 
 class Task(BaseModel):
     id: str = Field(default_factory=lambda: uuid.uuid4().hex[:8])
+    seq: int = 0  # submission order; set by the dispatcher
     priority: int = 0  # higher wins; FIFO within equal priority
     steps: list[TaskStep]
-    status: str = "queued"  # queued | active | done | cancelled | failed
+    status: Literal["queued", "active", "done", "cancelled", "failed"] = "queued"
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     assigned_to: str | None = None
 
-    def goal(self) -> str:
-        return self.steps[-1].node if self.steps else ""
+    def __lt__(self, other: "Task") -> bool:
+        """Dispatch order: highest priority first, then FIFO (seq)."""
+        return (-self.priority, self.seq) < (-other.priority, other.seq)

@@ -1,18 +1,21 @@
+import uuid
+
 import pytest
 from fastapi.testclient import TestClient
 
+from lib.world import TICK
 from server.main import create_app
-from sim.world import TICK
 
 
 @pytest.fixture
 def client():
-    with TestClient(create_app(sim_mode="local")) as c:
+    app = create_app(sim_mode="local", name=f"api-{uuid.uuid4().hex[:6]}")
+    with TestClient(app) as c:
         yield c
 
 
 def tick(count=1):
-    from sim.dispatcher import get_dispatcher
+    from server.dispatcher import get_dispatcher
     d = get_dispatcher()
     for _ in range(count):
         d.tick(TICK)
@@ -53,7 +56,6 @@ def test_task_submit_priority_queue_ops(client):
     assert t["status"] == "queued"
     q = client.get("/api/queue").json()
     assert q[0]["id"] == t["id"]
-    assert client.patch(f"/api/queue/{t['id']}", json={"priority": 7}).json()["priority"] == 7
     assert client.delete(f"/api/queue/{t['id']}").status_code == 204
     assert client.get("/api/queue").json() == []
     assert client.delete(f"/api/queue/{t['id']}").status_code == 404

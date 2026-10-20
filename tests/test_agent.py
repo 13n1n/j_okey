@@ -2,11 +2,11 @@ import math
 
 import pytest
 
-from sim.agent import RobotAgent
-from sim.models import MapGraph
-from sim.transport import MemoryTransport
-from sim.vda5050 import Action, ActionParameter, NodePosition, Order, OrderEdge, OrderNode
-from sim.world import TICK, Body, PhysicalWorld
+from lib.agent import RobotAgent
+from lib.models import MapGraph
+from server.transport import MemoryTransport
+from lib.vda5050 import Action, ActionParameter, NodePosition, Order, OrderEdge, OrderNode
+from lib.world import TICK, Body, PhysicalWorld
 
 MAP = MapGraph.load("map/normal.json")
 

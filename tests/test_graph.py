@@ -2,8 +2,8 @@ import math
 
 import pytest
 
-from sim.graph import Graph, PathNotFound
-from sim.models import MapGraph
+from lib.graph import Graph, PathNotFound
+from lib.models import MapGraph
 
 
 @pytest.fixture

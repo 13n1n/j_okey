@@ -29,7 +29,7 @@ def _resolve_script(script: str | None) -> str:
 
 
 class LocalRobotFactory(RobotFactory):
-    def __init__(self, dispatcher) -> None:  # sim.dispatcher.Dispatcher
+    def __init__(self, dispatcher) -> None:  # server.dispatcher.Dispatcher
         self._dispatcher = dispatcher
 
     def create(self, serial: str, node_id: str) -> None:

@@ -1,54 +1,69 @@
+import uuid
+
 import pytest
 
-from sim.dispatcher import Dispatcher, TaskQueue, get_dispatcher, init_dispatcher
-from sim.models import DROP, MapGraph, PICK, Task, TaskStep, WAIT
-from sim.transport import MemoryTransport
-from sim.world import TICK
+from lib.models import DROP, MapGraph, PICK, Task, TaskStep, WAIT
+from lib.world import TICK
+from server.dispatcher import Dispatcher, get_dispatcher, init_dispatcher
+from server.transport import MemoryTransport
 
 MAP = MapGraph.load("map/normal.json")
 
 
 def make_dispatcher() -> Dispatcher:
-    return Dispatcher(MAP, MemoryTransport())
+    return Dispatcher(f"test-{uuid.uuid4().hex[:6]}", MAP, MemoryTransport())
 
 
-def test_priority_order_fifo_within_priority():
-    q = TaskQueue()
-    a = Task(id="a", steps=[TaskStep(node="n00")], priority=1)
-    b = Task(id="b", steps=[TaskStep(node="n01")], priority=5)
-    c = Task(id="c", steps=[TaskStep(node="n02")], priority=1)
-    d = Task(id="d", steps=[TaskStep(node="n03")], priority=5)
-    for t in (a, b, c, d):
-        q.push(t)
-    assert [t.id for t in q.peek_order()] == ["b", "d", "a", "c"]
-    assert q.pop().id == "b"
-    q.reprioritize("a", 9)
-    assert q.pop().id == "a"
-    assert q.pop().id == "d"
-    assert q.pop().id == "c"
-    assert q.pop() is None
+def _task(tid: str, node: str, priority: int, seq: int) -> Task:
+    return Task(id=tid, steps=[TaskStep(node=node)], priority=priority, seq=seq)
 
 
-def test_remove_and_len():
-    q = TaskQueue()
-    t = Task(steps=[TaskStep(node="n00")])
-    q.push(t)
-    assert len(q) == 1
-    assert q.remove(t.id) is True
-    assert q.remove(t.id) is False
-    assert len(q) == 0
-    assert t.status == "cancelled"
+def test_task_ordering_priority_then_fifo():
+    a, b, c, d = (_task("a", "n00", 1, 0), _task("b", "n01", 5, 1),
+                  _task("c", "n02", 1, 2), _task("d", "n03", 5, 3))
+    assert min(a, b, c, d) is b  # __lt__: highest priority first
+    assert sorted([a, b, c, d]) == [b, d, a, c]  # FIFO within equal priority
+
+
+def test_queue_is_stdlib_priority_queue():
+    d = make_dispatcher()
+    t_low = d.submit_task([TaskStep(node="n00")], priority=0)
+    t_high = d.submit_task([TaskStep(node="n01")], priority=5)
+    assert d._queue.qsize() == 2
+    assert [t.id for t in d.queued()] == [t_high.id, t_low.id]
+    assert d._next_task() is t_high
+
+
+def test_remove_queued_is_lazy():
+    d = make_dispatcher()
+    t1 = d.submit_task([TaskStep(node="n00")], priority=5)
+    t2 = d.submit_task([TaskStep(node="n01")], priority=0)
+    assert d.remove_queued(t1.id) is True
+    assert d.remove_queued(t1.id) is False  # already cancelled
+    assert d.queued() == [t2]
+    assert d._next_task() is t2  # cancelled entry skipped lazily
+    assert t1.status == "cancelled"
+
+
+def test_singleton_metaclass_memoizes_on_name():
+    name = f"memo-{uuid.uuid4().hex[:6]}"
+    transport = MemoryTransport()
+    d1 = Dispatcher(name, MAP, transport)
+    d2 = Dispatcher(name, MAP, MemoryTransport())  # same name -> same instance
+    assert d1 is d2
+    d3 = Dispatcher(f"other-{uuid.uuid4().hex[:6]}", MAP, transport)
+    assert d1 is not d3
 
 
 def test_singleton_accessor():
-    import sim.dispatcher as mod
-    saved = mod._DISPATCHER
-    mod._DISPATCHER = None
+    import server.dispatcher as mod
+    saved, mod._DISPATCHER = mod._DISPATCHER, None
     try:
         with pytest.raises(RuntimeError):
             get_dispatcher()
-        d = init_dispatcher(MAP, MemoryTransport())
+        d = init_dispatcher(f"acc-{uuid.uuid4().hex[:6]}", MAP, MemoryTransport())
         assert get_dispatcher() is d
+        assert Dispatcher(d.name, MAP, MemoryTransport()) is d  # accessor and metaclass agree
     finally:
         mod._DISPATCHER = saved
 
@@ -94,11 +109,9 @@ def test_random_event_and_queue_ops():
     d = make_dispatcher()
     d.spawn_local_robot("r1", "n22")
     t = d.spawn_random_event()
-    assert len(d.queue()) == 1
-    d.reprioritize(t.id, 7)
-    assert d.queue()[0].priority == 7
+    assert len(d.queued()) == 1
     assert d.remove_queued(t.id) is True
-    assert d.queue() == []
+    assert d.queued() == []
 
 
 def test_snapshot_shape():
@@ -165,7 +178,7 @@ def test_auto_events():
     d.spawn_local_robot("r1", "n22")
     d.auto_events = True
     d.tick(TICK)
-    assert len(d.queue()) + (1 if d.snapshot()["activeTask"] else 0) >= 1
+    assert len(d.queued()) + (1 if d.snapshot()["activeTask"] else 0) >= 1
 
 
 def test_duplicate_serial_rejected():

@@ -6,8 +6,8 @@ import random
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, field_validator
 
-from sim.dispatcher import get_dispatcher
-from sim.models import ACTIONS, TaskStep
+from server.dispatcher import get_dispatcher
+from lib.models import ACTIONS, TaskStep
 
 router = APIRouter(prefix="/api")
 
@@ -32,10 +32,6 @@ class StepIn(BaseModel):
 class TaskIn(BaseModel):
     steps: list[StepIn]
     priority: int = 0
-
-
-class PriorityIn(BaseModel):
-    priority: int
 
 
 class AutoIn(BaseModel):
@@ -67,7 +63,7 @@ def get_state():
 
 @router.get("/queue")
 def get_queue():
-    return [t.model_dump(mode="json") for t in get_dispatcher().queue()]
+    return [t.model_dump(mode="json") for t in get_dispatcher().queued()]
 
 
 @router.get("/tasks")
@@ -86,14 +82,6 @@ def post_task(body: TaskIn):
         except KeyError:
             raise HTTPException(422, f"unknown node {s.node!r}") from None
     return d.submit_task([TaskStep(**s.model_dump()) for s in body.steps], body.priority).model_dump(mode="json")
-
-
-@router.patch("/queue/{task_id}")
-def patch_queue(task_id: str, body: PriorityIn):
-    task = get_dispatcher().reprioritize(task_id, body.priority)
-    if task is None:
-        raise HTTPException(404, "no such queued task")
-    return task.model_dump(mode="json")
 
 
 @router.delete("/queue/{task_id}", status_code=204)

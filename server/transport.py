@@ -11,7 +11,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Callable
 from typing import Any
 
-from .vda5050 import Order, State
+from lib.vda5050 import Order, State
 
 OrderHandler = Callable[[str, Order], None]
 StateHandler = Callable[[str, State], None]

@@ -2,8 +2,8 @@ import math
 
 import pytest
 
-from sim.models import Bounds
-from sim.world import ROT_SPEED, TICK, Body, PhysicalWorld, angle_diff
+from lib.models import Bounds
+from lib.world import ROT_SPEED, TICK, Body, PhysicalWorld, angle_diff
 
 
 def run(world, seconds):

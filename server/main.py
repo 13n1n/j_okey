@@ -12,10 +12,10 @@ from fastapi.staticfiles import StaticFiles
 
 from server.api import router as api_router
 from server.robots_factory import LocalRobotFactory, PodmanRobotFactory, RobotFactory
-from sim.dispatcher import init_dispatcher
-from sim.models import MapGraph
-from sim.transport import MemoryTransport, MqttTransport, Transport
-from sim.world import TICK
+from server.dispatcher import init_dispatcher
+from server.transport import MemoryTransport, MqttTransport, Transport
+from lib.models import MapGraph
+from lib.world import TICK
 
 STATIC = Path(__file__).parent / "static"
 STARTUP_ROBOTS = [("fuzzy-waffle-40", "n22"), ("shiny-pelican-71", "n26")]
@@ -29,7 +29,10 @@ async def _clock(dispatcher) -> None:
 
 def create_app(map_file: str = "map/normal.json",
                sim_mode: str | None = None,
-               mqtt_host: str | None = None) -> FastAPI:
+               mqtt_host: str | None = None,
+               name: str | None = None) -> FastAPI:
+    """`name` keys the memoized dispatcher singleton: the server uses the map
+    name; tests pass unique names to get isolated instances."""
     mode = sim_mode or os.environ.get("SIM_MODE", "local")
     map_graph = MapGraph.load(map_file)
 
@@ -42,7 +45,7 @@ def create_app(map_file: str = "map/normal.json",
             transport.start()
         else:
             transport = MemoryTransport()
-        dispatcher = init_dispatcher(map_graph, transport)
+        dispatcher = init_dispatcher(name or map_graph.name, map_graph, transport)
         factory = (PodmanRobotFactory(map_graph, map_name=map_graph.name)
                    if mode == "podman" else LocalRobotFactory(dispatcher))
         app.state.factory = factory

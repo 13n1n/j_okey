@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import itertools
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -40,7 +40,7 @@ class ActionParameter(VdaModel):
 class Action(VdaModel):
     action_id: str
     action_type: str  # wait | pick | drop (custom actions allowed by spec)
-    blocking_type: str = "SOFT"  # SOFT | HARD
+    blocking_type: Literal["SOFT", "HARD"] = "SOFT"
     action_parameters: list[ActionParameter] = Field(default_factory=list)
 
 
@@ -66,7 +66,6 @@ class OrderEdge(VdaModel):
     start_node_id: str
     end_node_id: str
     released: bool = True
-    max_speed: float = 1.0
 
 
 class Order(Header):
@@ -92,7 +91,7 @@ class Error(VdaModel):
 class ActionState(VdaModel):
     action_id: str
     action_type: str
-    action_status: str  # WAITING | RUNNING | FINISHED | FAILED
+    action_status: Literal["WAITING", "RUNNING", "FINISHED", "FAILED"]
 
 
 class AgvPosition(VdaModel):

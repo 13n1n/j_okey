@@ -2,7 +2,7 @@
 import pytest
 
 from server.robots_factory import PodmanRobotFactory, _resolve_script
-from sim.models import MapGraph
+from lib.models import MapGraph
 
 MAP = MapGraph.load("map/normal.json")
 

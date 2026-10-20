@@ -4,9 +4,9 @@ import json
 import pytest
 
 from robot_sim.runtime import RobotRuntime
-from sim.models import MapGraph
-from sim.vda5050 import NodePosition, Order, OrderEdge, OrderNode
-from sim.world import TICK
+from lib.models import MapGraph
+from lib.vda5050 import NodePosition, Order, OrderEdge, OrderNode
+from lib.world import TICK
 
 MAP = "map/normal.json"
 
