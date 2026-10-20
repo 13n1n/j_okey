@@ -1,0 +1,73 @@
+"""FastAPI app factory: singleton dispatcher, sim clock, static UI."""
+from __future__ import annotations
+
+import asyncio
+import os
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+from fastapi import FastAPI
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+
+from server.api import router as api_router
+from server.robots_factory import LocalRobotFactory, PodmanRobotFactory, RobotFactory
+from sim.dispatcher import init_dispatcher
+from sim.models import MapGraph
+from sim.transport import MemoryTransport, MqttTransport, Transport
+from sim.world import TICK
+
+STATIC = Path(__file__).parent / "static"
+STARTUP_ROBOTS = [("fuzzy-waffle-40", "n22"), ("shiny-pelican-71", "n26")]
+
+
+async def _clock(dispatcher) -> None:
+    while True:
+        dispatcher.tick(TICK)
+        await asyncio.sleep(TICK)
+
+
+def create_app(map_file: str = "map/normal.json",
+               sim_mode: str | None = None,
+               mqtt_host: str | None = None) -> FastAPI:
+    mode = sim_mode or os.environ.get("SIM_MODE", "local")
+    map_graph = MapGraph.load(map_file)
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        transport: Transport
+        factory: RobotFactory
+        if mode == "podman":
+            transport = MqttTransport(mqtt_host or os.environ.get("MQTT_HOST", "mosquitto"))
+            transport.start()
+        else:
+            transport = MemoryTransport()
+        dispatcher = init_dispatcher(map_graph, transport)
+        factory = (PodmanRobotFactory(map_graph, map_name=map_graph.name)
+                   if mode == "podman" else LocalRobotFactory(dispatcher))
+        app.state.factory = factory
+        app.state.dispatcher = dispatcher
+        if isinstance(factory, LocalRobotFactory):
+            for serial, node in STARTUP_ROBOTS:
+                dispatcher.spawn_local_robot(serial, node)
+        clock = asyncio.create_task(_clock(dispatcher))
+        yield
+        clock.cancel()
+        try:
+            await clock
+        except asyncio.CancelledError:
+            pass
+        transport.stop()
+
+    app = FastAPI(title="j-okey dispatcher", lifespan=lifespan)
+    app.include_router(api_router)
+
+    @app.get("/")
+    def index() -> FileResponse:
+        return FileResponse(STATIC / "index.html")
+
+    app.mount("/static", StaticFiles(directory=STATIC), name="static")
+    return app
+
+
+app = create_app()

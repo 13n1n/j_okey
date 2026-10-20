@@ -1,0 +1,81 @@
+"""Browser-level check of the full pipeline UI (canvas, AJAX, buttons)."""
+import pytest
+
+pytest.importorskip("playwright.sync_api")
+from playwright.sync_api import sync_playwright  # noqa: E402
+
+from fastapi.testclient import TestClient  # noqa: E402
+
+from server.main import create_app  # noqa: E402
+
+
+@pytest.fixture(scope="module")
+def base_url():
+    import threading
+
+    import uvicorn
+    app = create_app(sim_mode="local")
+    config = uvicorn.Config(app, host="127.0.0.1", port=0, log_level="warning")
+    server = uvicorn.Server(config)
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    while not server.started:
+        thread.join(0.05)
+    yield f"http://127.0.0.1:{server.servers[0].sockets[0].getsockname()[1]}"
+    server.should_exit = True
+
+
+def test_ui_full_pipeline(base_url):
+    errors = []
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        page = browser.new_page()
+        page.on("console", lambda m: errors.append(m.text) if m.type == "error" else None)
+        page.on("pageerror", lambda e: errors.append(str(e)))
+        page.goto(base_url, wait_until="domcontentloaded")  # app polls -> never networkidle
+
+        # fleet table shows the two startup robots
+        page.wait_for_function(
+            "() => document.querySelectorAll('#fleet-tbody tr').length === 2", timeout=10000)
+
+        # canvas is painted (map edges/nodes render)
+        painted = page.evaluate("""() => {
+            const c = document.getElementById('map-canvas');
+            const d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data;
+            let n = 0; for (let i = 3; i < d.length; i += 4) if (d[i] > 0) n++; return n;
+        }""")
+        assert painted > 3000
+
+        # spawn event via the real button; orange route line must appear on canvas
+        page.click("#spawn-event-btn")
+        page.wait_for_function(
+            "() => fetch('/api/state').then(r => r.json()).then(d => "
+            "d.robots.some(x => x.route.length > 1))", timeout=10000)
+
+        # orange pixels present (route line / action nodes are #f59e0b)
+        orange = page.evaluate("""() => {
+            const c = document.getElementById('map-canvas');
+            const d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data;
+            let n = 0;
+            for (let i = 0; i < d.length; i += 4)
+                if (d[i] > 200 && d[i+1] > 120 && d[i+1] < 190 && d[i+2] < 60) n++;
+            return n;
+        }""")
+        assert orange > 50
+
+        # queued counter reacts; add robot works; selection works
+        page.click("#add-robot-btn")
+        page.wait_for_function(
+            "() => document.querySelectorAll('#fleet-tbody tr').length === 3", timeout=10000)
+        page.click("#fleet-tbody tr:first-child td")
+        assert "name:" in page.inner_text("#inspector-content")
+
+        # pause events toggles active class via real API roundtrip
+        page.click("#pause-events-btn")
+        page.wait_for_function(
+            "() => document.getElementById('pause-events-btn').classList.contains('active')",
+            timeout=10000)
+        page.click("#pause-events-btn")
+
+        browser.close()
+    assert not errors, f"browser errors: {errors[:5]}"

@@ -1,86 +1,91 @@
-# j_okey - warehouse robot simulation (ROS 2 Jazzy + VDA5050 + Web GUI)
+# j_okey — warehouse robot dispatcher (FastAPI + VDA5050 + pydantic)
 
-Test assignment: a warehouse map, robot simulators, and an order orchestrator
-controlling a fleet. Each robot is a separate pod running ROS 2 Jazzy nodes;
-the dispatcher (mosquitto + orchestrator + web GUI) talks to robots over
-VDA5050-style MQTT.
+Web application to control a fleet of simulated warehouse robots over
+VDA5050-style JSON. The dispatcher is a process-wide singleton with a
+prioritized task queue; v0.1 assigns **one order at a time across the fleet**
+(serial dispatch — an algorithm simplification, not a design limit).
 
-## Quickstart (Ubuntu 24.04 + podman)
+## Quickstart (local, in-process robots)
 
 ```bash
-# one-time: rootless podman socket (needed for spawning robots from the GUI)
-systemctl --user enable --now podman.socket
-
-./deploy/run.sh          # builds images, starts dispatcher pod + 1 robot
+python3 -m venv .venv && .venv/bin/pip install fastapi "uvicorn[standard]" \
+    "pydantic>=2,<3" "paho-mqtt>=2.1,<3" pytest httpx
+.venv/bin/python -m uvicorn server.main:app --port 8501
 xdg-open http://localhost:8501
 ```
 
-Teardown: `./deploy/teardown.sh`. Hardcore stress-test map: `MAP=hardcore ./deploy/run.sh`.
-
-Run unit tests (host python + pytest, no ROS needed):
+Tests (no broker, no ROS, no podman needed):
 
 ```bash
-python3 -m pytest
+.venv/bin/python -m pytest
 ```
 
-## What you get
+## Quickstart (deployed: podman, one container per robot)
 
-- **Maps** (`map/*.json`): walls + navigation nodes + allowed edges -
-  `normal`, `hardcore` (stress test) and `archive` (tape storage scenario:
-  10 shelves, 3 recorders; switch via the GUI dropdown, it wipes the fleet
-  and files and spawns a fresh robot).
-- **Robot simulator** (`robot_sim/`): ROS 2 node executing *static
-  programs* of primitive parts - `go forward/backward N units` (1 unit =
-  one cell-to-cell hop, 1.5 units/s so a hop takes 0.67 s), `turn
-  +-90/180 deg` (140 deg/s), `wait S seconds` - and reporting an event
-  right after every completed part. Minimal physics: wall contact =
-  stop + error report; `pauseOrder`/`resumeOrder` freeze mid-program.
-- **VDA5050 bridge** (`vda_bridge/`): ROS 2 node pairing each robot with
-  the MQTT broker (`uagv/v2.0/...` topics, JSON payloads, Last Will for
-  offline detection, per-part events relayed immediately).
-- **Orchestrator** (`orchestrator/`): master control. Dark-workshop mode
-  on the archive map. Routing is **space-time A***: every route is
-  planned once against a table of (node/edge, time-interval) reservations
-  and forged to the robot as one static program - paths never intersect
-  in space-time, robots **wait on nodes as scheduled parts** to let
-  others pass, and the executed tail of a route is released instead of
-  being carried ("dynamic" paths: a node is free again once its owner
-  left). Per-part completion events re-anchor schedules to actual
-  execution and trigger replans on drift; stuck robots block the graph,
-  proximity watch pauses both robots as a safety net, order rate
-  limiting, robot lifecycle, idle->park after 5 s, and a **tape archive
-  engine** (see docs/storage.md): console file ops become robot
-  fetch/return missions.
-- **GUI** (`gui/`): FastAPI + WebSockets + Canvas at 40 Hz. Tabs: **map**
-  (coordinate axes; robots are eyeballs whose pupil points along heading;
-  shelves show tape counts; click a robot or table row to select),
-  **system** (all containers: pod/state/uptime from podman + CPU/MEM of
-  each application process and the 1 CPU / 128 MB robot limits) and
-  **console** (multi-terminal tape console, see docs/storage.md). Fleet
-  view: queue count, spawn event / play-pause, Add robot (funny unique
-  names), maps dropdown. Inspector: W/S/A/D manual teleoperation (hold to
-  drive), stop/resume, fault injection, remove (with task-wipe warning).
+```bash
+# one-time: rootless podman socket (Add robot spawns robot pods through it)
+systemctl --user enable --now podman.socket
+./deploy/run.sh            # dispatcher pod: mosquitto + web server
+xdg-open http://localhost:8501   # then press "Add robot"
+```
 
-## Layout
+Each robot = **one pod, one container**: a ROS 2 Jazzy node with the MQTT
+client embedded in-process (`robot_sim/node.py` + `robot_sim/runtime.py`).
+No sidecars. Teardown: `./deploy/teardown.sh`.
 
-| Path | What it is |
+## Architecture
+
+```
+sim/                     shared domain (pure python + pydantic, no FastAPI)
+├── models.py            MapGraph/Node/Edge (map/*.json), Task, TaskStep
+├── vda5050.py           Order, OrderNode/Edge, Action, State (camelCase wire)
+├── graph.py             adjacency + Dijkstra
+├── world.py             deterministic physics: fixed dt, non-holonomic body
+│                        (forward/backward only, 1.5 m/s, infinite accel),
+│                        160 deg/s pivot, inelastic infinite-mass border
+│                        walls (slide, never bounce), 1 m node-to-wall margin
+├── agent.py             RobotAgent: VDA5050 order executor + drive policy,
+│                        wait/pick/drop actions, 5 Hz State emission
+├── transport.py         Transport ABC — MemoryTransport | MqttTransport
+└── dispatcher.py        singleton: fleet, priority queue (-priority, FIFO),
+                         serial assignment, fleet view built only from States
+server/
+├── main.py              app factory + lifespan (30 Hz sim clock in local mode)
+├── api.py               REST routes (thin)
+├── robots_factory.py    LocalRobotFactory | PodmanRobotFactory (SIM_MODE env)
+└── static/index.html    one-shot UI: example.html replica, AJAX 250 ms,
+                         orange route lines, orange action nodes
+robot_sim/
+├── runtime.py           ROS-free runtime: shared world+agent + embedded MQTT
+└── node.py              rclpy shell (params, ~/pose, ~/status topics)
+```
+
+The dispatcher's fleet view derives **exclusively from incoming VDA5050
+State messages** — local (MemoryTransport) and deployed (MQTT) robots are
+indistinguishable to it. Robots without a state for 2 s count as `offline`.
+
+## API
+
+| Method & path | What it does |
 |---|---|
-| `common/` | shared pure-python: map graph, VDA5050 codec, name generator |
-| `robot_sim/` | robot kinematics + ROS 2 node |
-| `vda_bridge/` | ROS 2 <-> MQTT gateway node |
-| `orchestrator/` | dispatcher, planner, fleet state |
-| `gui/` | FastAPI/WebSocket server + canvas front-end |
-| `deploy/` | Containerfiles, mosquitto config, run/spawn scripts |
-| `tests/` | pytest suite (90 tests) |
-| `docs/` | per-part documentation |
+| `GET /api/map` | warehouse graph (nodes, edges, bounds) |
+| `GET /api/state` | fleet snapshot: robots, routes, action nodes, queue count |
+| `GET /api/queue` | queued tasks in dispatch order |
+| `POST /api/tasks` | submit `{steps: [{node, action?, duration?}], priority}` |
+| `PATCH /api/queue/{id}` | reprioritize `{priority}` |
+| `DELETE /api/queue/{id}` | drop a queued task |
+| `GET /api/tasks` | task history |
+| `POST /api/events/spawn` | queue a random task (random priority 0–3, 40% with an action) |
+| `POST /api/events/auto` | `{enabled}` — auto-queue random tasks (dark-factory seed) |
+| `POST /api/robots` | add robot (local sim or podman pod, free parking node) |
+| `POST /api/robots/{serial}/orders/cancel` | cancel the robot's active order |
 
-## Docs
+`wait` actions dwell for `duration` seconds; `pick`/`drop` are instant
+(API-level only for now). Action nodes are painted orange in the UI, the
+whole route is drawn as an orange polyline.
 
-- [docs/architecture.md](docs/architecture.md) - pods, networks, data flow
-- [docs/vda5050.md](docs/vda5050.md) - implemented VDA5050 subset + deviations
-- [docs/ros2-interface.md](docs/ros2-interface.md) - ROS 2 topics, params, no-colcon trick
-- [docs/storage.md](docs/storage.md) - tape archive, console, queue mode, events
-- [docs/running.md](docs/running.md) - running, tests, troubleshooting
-- [docs/limitations.md](docs/limitations.md) - what is intentionally missing
+## Intentionally out of scope (v0.1)
 
-Assessor notes: [COMMENT.md](COMMENT.md)
+Parallel orders, node/edge reservations, deadlock avoidance, WASD
+teleoperation, battery, persistence. The seams are in place: `Transport`
+ABC, `RobotFactory` ABC, fleet dict in the dispatcher.

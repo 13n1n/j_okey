@@ -1,0 +1,687 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Warehouse Robot Simulation</title>
+    <style>
+        :root {
+            --bg-main: #111;
+            --bg-sidebar: #1a1a1a;
+            --border-color: #333;
+            --text-main: #d4d4d4;
+            --text-muted: #888;
+            --node-normal: #4b5563;
+            --node-orange: #f59e0b;
+            --node-green: #10b981;
+            --line-color: #374151;
+            --robot-color: #3b82f6;
+            --robot-stroke: #1e3a8a;
+            --selected-stroke: #ef4444;
+            --font-mono: 'Consolas', 'Courier New', monospace;
+        }
+
+        * { box-sizing: border-box; }
+
+        body {
+            margin: 0;
+            background-color: var(--bg-main);
+            color: var(--text-main);
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+            display: flex;
+            height: 100vh;
+            overflow: hidden;
+            font-size: 12px;
+        }
+
+        /* Layout */
+        .sidebar {
+            background-color: var(--bg-sidebar);
+            display: flex;
+            flex-direction: column;
+            padding: 10px;
+            z-index: 10;
+        }
+
+        .sidebar.left {
+            width: 60px;
+            border-right: 1px solid var(--border-color);
+            align-items: center;
+        }
+
+        .sidebar.right {
+            width: 320px;
+            border-left: 1px solid var(--border-color);
+        }
+
+        .main-content {
+            flex: 1;
+            position: relative;
+            background-color: var(--bg-main);
+            overflow: hidden;
+        }
+
+        canvas {
+            display: block;
+            width: 100%;
+            height: 100%;
+        }
+
+        /* UI Elements */
+        .btn {
+            background: #2a2a2a;
+            color: #ccc;
+            border: 1px solid #444;
+            padding: 6px 10px;
+            border-radius: 4px;
+            cursor: pointer;
+            font-size: 11px;
+            transition: background 0.2s;
+            text-align: left;
+            width: 100%;
+            margin-bottom: 4px;
+        }
+
+        .btn:hover { background: #333; }
+        .btn.active { background: #333; color: #fff; border-color: #555; }
+        
+        .fleet-header {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            margin-bottom: 10px;
+            font-size: 13px;
+            font-weight: 600;
+        }
+
+        .fleet-controls {
+            display: flex;
+            gap: 5px;
+            margin-bottom: 15px;
+        }
+
+        .fleet-controls .btn { flex: 1; text-align: center; margin-bottom: 0; }
+
+        table {
+            width: 100%;
+            border-collapse: collapse;
+            font-size: 11px;
+            font-family: var(--font-mono);
+            margin-bottom: 10px;
+        }
+
+        th {
+            text-align: left;
+            color: var(--text-muted);
+            border-bottom: 1px solid var(--border-color);
+            padding-bottom: 4px;
+            font-weight: normal;
+        }
+
+        td {
+            padding: 6px 0;
+            border-bottom: 1px solid #2a2a2a;
+            color: #bbb;
+            cursor: pointer;
+        }
+
+        tr.selected-row td {
+            color: var(--text-main);
+            background: #2a2a2a;
+        }
+
+        #inspector {
+            margin-top: 20px;
+            border-top: 1px solid var(--border-color);
+            padding-top: 15px;
+            font-family: var(--font-mono);
+            font-size: 11px;
+            min-height: 150px;
+        }
+
+        .inspector-title {
+            color: var(--text-muted);
+            margin-bottom: 12px;
+            text-transform: uppercase;
+            font-size: 10px;
+            letter-spacing: 0.5px;
+        }
+
+        .inspector-row {
+            display: flex;
+            justify-content: space-between;
+            margin-bottom: 6px;
+        }
+        
+        .inspector-label { color: #666; }
+        .inspector-value { color: #ddd; }
+        
+        .no-selection {
+            color: #555;
+            font-style: italic;
+            text-align: center;
+            margin-top: 20px;
+        }
+    </style>
+</head>
+<body>
+
+    <!-- Left Sidebar -->
+    <aside class="sidebar left">
+        <button class="btn active">map</button>
+    </aside>
+
+    <!-- Main Map Area -->
+    <main class="main-content">
+        <canvas id="map-canvas"></canvas>
+    </main>
+
+    <!-- Right Sidebar -->
+    <aside class="sidebar right">
+        <div class="fleet-header">
+            <span>Fleet</span>
+        </div>
+        <div style="margin-bottom: 12px; color: #888;">queued tasks: 0</div>
+        
+        <div class="fleet-controls">
+            <button class="btn">spawn event</button>
+            <button class="btn">pause events</button>
+        </div>
+
+        <table>
+            <thead>
+                <tr>
+                    <th>robot</th>
+                    <th>status</th>
+                    <th>order</th>
+                    <th>goal</th>
+                    <th>errors</th>
+                </tr>
+            </thead>
+            <tbody id="fleet-tbody"></tbody>
+        </table>
+
+        <button id="add-robot-btn" class="btn" style="text-align: center; margin-bottom: 20px;">Add robot</button>
+
+        <div id="inspector">
+            <div class="inspector-title">Inspector</div>
+            <div id="inspector-content">
+                <div class="no-selection">No robot selected</div>
+            </div>
+        </div>
+    </aside>
+
+    <script>
+        /**
+         * UTILS
+         */
+        const Utils = {
+            lerp: (start, end, t) => start * (1 - t) + end * t,
+            randomChoice: (arr) => arr[Math.floor(Math.random() * arr.length)],
+            generateId: () => Math.random().toString(36).substr(2, 9),
+            dist: (x1, y1, x2, y2) => Math.hypot(x2 - x1, y2 - y1)
+        };
+
+        /**
+         * MODELS
+         */
+        class Node {
+            constructor(id, x, y, type = 'normal') {
+                this.id = id;
+                this.x = x;
+                this.y = y;
+                this.type = type;
+                this.connections = [];
+            }
+            connect(node) {
+                if (!this.connections.includes(node)) this.connections.push(node);
+            }
+        }
+
+        class Robot {
+            constructor(name, startNode) {
+                this.id = Utils.generateId();
+                this.name = name;
+                this.currentNode = startNode;
+                this.targetNode = null;
+                
+                this.progress = 0;
+                this.speed = 1.2 + Math.random() * 0.8;
+                this.isMoving = false;
+                this.waitTime = 0; // Replaces setTimeout for consistent game loop timing
+                
+                // Stats
+                this.status = 'idle';
+                this.order = '-';
+                this.goal = '-';
+                this.errors = '-';
+
+                // Pixel coords for rendering
+                this.px = 0;
+                this.py = 0;
+
+                this.pickNewTarget();
+            }
+
+            pickNewTarget() {
+                if (this.currentNode.connections.length > 0) {
+                    this.targetNode = Utils.randomChoice(this.currentNode.connections);
+                    this.isMoving = true;
+                    this.progress = 0;
+                    this.status = 'moving';
+                } else {
+                    this.waitTime = 1; // Try again later if dead end
+                }
+            }
+
+            update(dt) {
+                if (!this.isMoving || !this.targetNode) {
+                    // Idle state timer
+                    this.waitTime -= dt;
+                    if (this.waitTime <= 0) {
+                        this.pickNewTarget();
+                    }
+                    return;
+                }
+
+                // Moving state
+                this.progress += this.speed * dt;
+                
+                if (this.progress >= 1) {
+                    this.progress = 1;
+                    this.currentNode = this.targetNode;
+                    this.targetNode = null; // Clear target so it doesn't snap
+                    this.status = 'idle';
+                    this.isMoving = false;
+                    this.waitTime = 0.5 + Math.random() * 1.0; // Wait 0.5s to 1.5s before next move
+                }
+            }
+        }
+
+        /**
+         * GRAPH
+         */
+        class MapGraph {
+            constructor() {
+                this.nodes = new Map();
+                this.buildGrid();
+            }
+
+            addNode(id, x, y, type = 'normal') {
+                const node = new Node(id, x, y, type);
+                this.nodes.set(id, node);
+                return node;
+            }
+
+            connectNodes(id1, id2) {
+                const n1 = this.nodes.get(id1);
+                const n2 = this.nodes.get(id2);
+                if (n1 && n2) {
+                    n1.connect(n2);
+                    n2.connect(n1);
+                }
+            }
+
+            buildGrid() {
+                // Main 5x5 Grid
+                for (let x = 0; x <= 4; x++) {
+                    for (let y = 0; y <= 4; y++) {
+                        this.addNode(`n${x}${y}`, x, y);
+                    }
+                }
+                // Orange nodes
+                this.addNode('n15', 5, 1, 'orange');
+                this.addNode('n25', 5, 2, 'orange');
+                this.addNode('n35', 5, 3, 'orange');
+                // Green nodes
+                this.addNode('n16', 6, 1, 'green');
+                this.addNode('n26', 6, 2, 'green');
+                this.addNode('n36', 6, 3, 'green');
+
+                // Connect Main Grid
+                for (let x = 0; x < 4; x++) {
+                    for (let y = 0; y <= 4; y++) {
+                        this.connectNodes(`n${x}${y}`, `n${x+1}${y}`);
+                    }
+                }
+                for (let x = 0; x <= 4; x++) {
+                    for (let y = 0; y < 4; y++) {
+                        this.connectNodes(`n${x}${y}`, `n${x}${y+1}`);
+                    }
+                }
+
+                // Connect to Orange nodes
+                this.connectNodes('n41', 'n15');
+                this.connectNodes('n42', 'n25');
+                this.connectNodes('n43', 'n35');
+
+                // Connect Orange to Green
+                this.connectNodes('n15', 'n16');
+                this.connectNodes('n25', 'n26');
+                this.connectNodes('n35', 'n36');
+            }
+
+            getGreenNodes() {
+                return Array.from(this.nodes.values()).filter(n => n.type === 'green');
+            }
+        }
+
+        /**
+         * RENDERER (Canvas)
+         */
+        class CanvasRenderer {
+            constructor(canvasId, graph) {
+                this.canvas = document.getElementById(canvasId);
+                this.ctx = this.canvas.getContext('2d');
+                this.graph = graph;
+                
+                this.cellSize = 0;
+                this.offsetX = 0;
+                this.offsetY = 0;
+                
+                this.resize();
+                window.addEventListener('resize', () => this.resize());
+            }
+
+            resize() {
+                const parent = this.canvas.parentElement;
+                this.canvas.width = parent.clientWidth;
+                this.canvas.height = parent.clientHeight;
+                this.calculateLayout();
+            }
+
+            calculateLayout() {
+                const padding = 60;
+                const gridW = 6; // max x
+                const gridH = 4; // max y
+
+                const availW = this.canvas.width - padding * 2;
+                const availH = this.canvas.height - padding * 2;
+
+                this.cellSize = Math.min(availW / gridW, availH / gridH);
+
+                const totalGridW = gridW * this.cellSize;
+                const totalGridH = gridH * this.cellSize;
+                
+                this.offsetX = (this.canvas.width - totalGridW) / 2;
+                this.offsetY = (this.canvas.height - totalGridH) / 2;
+            }
+
+            getCanvasCoords(node) {
+                const px = this.offsetX + node.x * this.cellSize;
+                const py = this.canvas.height - this.offsetY - (node.y * this.cellSize);
+                return { px, py };
+            }
+
+            draw(robots, selectedRobotId) {
+                this.ctx.clearRect(0, 0, this.canvas.width, this.canvas.height);
+                this.drawEdges();
+                this.drawNodes();
+                this.drawRobots(robots, selectedRobotId);
+            }
+
+            drawEdges() {
+                this.ctx.strokeStyle = '#374151';
+                this.ctx.lineWidth = 6;
+                this.ctx.lineCap = 'round';
+
+                const drawn = new Set();
+                this.graph.nodes.forEach(node => {
+                    node.connections.forEach(conn => {
+                        const edgeId = [node.id, conn.id].sort().join('-');
+                        if (!drawn.has(edgeId)) {
+                            drawn.add(edgeId);
+                            const p1 = this.getCanvasCoords(node);
+                            const p2 = this.getCanvasCoords(conn);
+
+                            this.ctx.beginPath();
+                            this.ctx.moveTo(p1.px, p1.py);
+                            this.ctx.lineTo(p2.px, p2.py);
+                            this.ctx.stroke();
+                        }
+                    });
+                });
+            }
+
+            drawNodes() {
+                this.graph.nodes.forEach(node => {
+                    const { px, py } = this.getCanvasCoords(node);
+                    
+                    this.ctx.beginPath();
+                    this.ctx.arc(px, py, 16, 0, Math.PI * 2);
+                    this.ctx.fillStyle = node.type === 'normal' ? '#4b5563' : 
+                                        node.type === 'orange' ? '#f59e0b' : '#10b981';
+                    this.ctx.fill();
+                    this.ctx.strokeStyle = '#111';
+                    this.ctx.lineWidth = 2;
+                    this.ctx.stroke();
+
+                    if (['n15', 'n25', 'n35', 'n16', 'n26', 'n36'].includes(node.id)) {
+                        this.ctx.fillStyle = '#888';
+                        this.ctx.font = '12px Consolas, monospace';
+                        this.ctx.textAlign = 'center';
+                        this.ctx.fillText(node.id, px, py - 25);
+                    }
+                });
+            }
+
+            drawRobots(robots, selectedRobotId) {
+                robots.forEach(robot => {
+                    const p1 = this.getCanvasCoords(robot.currentNode);
+                    let px = p1.px;
+                    let py = p1.py;
+
+                    if (robot.isMoving && robot.targetNode) {
+                        const p2 = this.getCanvasCoords(robot.targetNode);
+                        px = Utils.lerp(p1.px, p2.px, robot.progress);
+                        py = Utils.lerp(p1.py, p2.py, robot.progress);
+                    }
+
+                    robot.px = px;
+                    robot.py = py;
+
+                    // Draw Robot Body
+                    this.ctx.beginPath();
+                    this.ctx.arc(px, py, 14, 0, Math.PI * 2);
+                    this.ctx.fillStyle = '#3b82f6';
+                    this.ctx.fill();
+                    
+                    this.ctx.lineWidth = robot.id === selectedRobotId ? 4 : 2;
+                    this.ctx.strokeStyle = robot.id === selectedRobotId ? '#ef4444' : '#1e3a8a';
+                    this.ctx.stroke();
+
+                    // Draw Eye
+                    this.ctx.beginPath();
+                    this.ctx.arc(px + 4, py - 4, 6, 0, Math.PI * 2);
+                    this.ctx.fillStyle = 'white';
+                    this.ctx.fill();
+
+                    this.ctx.beginPath();
+                    this.ctx.arc(px + 6, py - 4, 2.5, 0, Math.PI * 2);
+                    this.ctx.fillStyle = 'black';
+                    this.ctx.fill();
+
+                    // Draw Name Label
+                    this.ctx.fillStyle = '#999';
+                    this.ctx.font = '14px Consolas, monospace';
+                    this.ctx.textAlign = 'center';
+                    this.ctx.fillText(robot.name, px, py - 24);
+                });
+            }
+
+            getRobotAt(mouseX, mouseY, robots) {
+                for (let i = robots.length - 1; i >= 0; i--) {
+                    const robot = robots[i];
+                    if (Utils.dist(mouseX, mouseY, robot.px, robot.py) <= 16) {
+                        return robot;
+                    }
+                }
+                return null;
+            }
+        }
+
+        /**
+         * FLEET MANAGER
+         */
+        class FleetManager {
+            constructor(graph, renderer) {
+                this.graph = graph;
+                this.renderer = renderer;
+                this.robots = [];
+                this.selectedRobot = null;
+                this.lastTime = performance.now();
+                
+                this.tbody = document.getElementById('fleet-tbody');
+                this.inspectorContent = document.getElementById('inspector-content');
+                
+                this.setupEvents();
+                this.gameLoop = this.gameLoop.bind(this);
+                requestAnimationFrame(this.gameLoop);
+            }
+
+            setupEvents() {
+                document.getElementById('add-robot-btn').addEventListener('click', () => this.addRobot());
+                
+                this.renderer.canvas.addEventListener('click', (e) => {
+                    const rect = this.renderer.canvas.getBoundingClientRect();
+                    const mouseX = e.clientX - rect.left;
+                    const mouseY = e.clientY - rect.top;
+                    
+                    const clickedRobot = this.renderer.getRobotAt(mouseX, mouseY, this.robots);
+                    if (clickedRobot) {
+                        this.selectRobot(clickedRobot.id);
+                    } else {
+                        this.selectRobot(null);
+                    }
+                });
+            }
+
+            addRobot() {
+                const greenNodes = this.graph.getGreenNodes();
+                const occupiedNodeIds = this.robots.map(r => r.currentNode.id);
+                const availableNodes = greenNodes.filter(n => !occupiedNodeIds.includes(n.id));
+
+                if (availableNodes.length === 0) return;
+
+                const spawnNode = Utils.randomChoice(availableNodes);
+                
+                const prefixes = ['fuzzy', 'shiny', 'brave', 'quick', 'silent'];
+                const nouns = ['waffle', 'pelican', 'falcon', 'tiger', 'panda'];
+                const name = `${Utils.randomChoice(prefixes)}-${Utils.randomChoice(nouns)}-${Math.floor(Math.random()*100)}`;
+
+                const robot = new Robot(name, spawnNode);
+                this.robots.push(robot);
+                
+                this.updateTable();
+            }
+
+            selectRobot(id) {
+                if (id === null) {
+                    this.selectedRobot = null;
+                } else {
+                    const robot = this.robots.find(r => r.id === id);
+                    if (!robot) return;
+                    this.selectedRobot = robot;
+                }
+                
+                this.updateTable();
+                this.updateInspector();
+            }
+
+            updateInspector() {
+                if (!this.selectedRobot) {
+                    this.inspectorContent.innerHTML = '<div class="no-selection">No robot selected</div>';
+                    return;
+                }
+
+                const r = this.selectedRobot;
+                this.inspectorContent.innerHTML = `
+                    <div class="inspector-row">
+                        <span class="inspector-label">name:</span>
+                        <span class="inspector-value">${r.name}</span>
+                    </div>
+                    <div class="inspector-row">
+                        <span class="inspector-label">status:</span>
+                        <span class="inspector-value">${r.status}</span>
+                    </div>
+                    <div class="inspector-row">
+                        <span class="inspector-label">current:</span>
+                        <span class="inspector-value">${r.currentNode.id}</span>
+                    </div>
+                    <div class="inspector-row">
+                        <span class="inspector-label">target:</span>
+                        <span class="inspector-value">${r.targetNode ? r.targetNode.id : '-'}</span>
+                    </div>
+                    <div class="inspector-row">
+                        <span class="inspector-label">order:</span>
+                        <span class="inspector-value">${r.order}</span>
+                    </div>
+                `;
+            }
+
+            updateTable() {
+                this.tbody.innerHTML = '';
+                this.robots.forEach(robot => {
+                    const tr = document.createElement('tr');
+                    if (this.selectedRobot && this.selectedRobot.id === robot.id) {
+                        tr.classList.add('selected-row');
+                    }
+                    
+                    tr.innerHTML = `
+                        <td>${robot.name}</td>
+                        <td>${robot.status}</td>
+                        <td>${robot.order}</td>
+                        <td>${robot.goal}</td>
+                        <td>${robot.errors}</td>
+                    `;
+                    
+                    tr.addEventListener('click', () => this.selectRobot(robot.id));
+                    this.tbody.appendChild(tr);
+                });
+                
+                if (this.selectedRobot) this.updateInspector();
+            }
+
+            gameLoop(timestamp) {
+                const dt = (timestamp - this.lastTime) / 1000;
+                this.lastTime = timestamp;
+
+                let stateChanged = false;
+                this.robots.forEach(robot => {
+                    const prevStatus = robot.status;
+                    robot.update(dt);
+                    if (prevStatus !== robot.status) stateChanged = true;
+                });
+
+                this.renderer.draw(this.robots, this.selectedRobot ? this.selectedRobot.id : null);
+
+                if (stateChanged) {
+                    this.updateTable();
+                }
+
+                requestAnimationFrame(this.gameLoop);
+            }
+        }
+
+        /**
+         * INITIALIZATION
+         */
+        window.addEventListener('load', () => {
+            const graph = new MapGraph();
+            const renderer = new CanvasRenderer('map-canvas', graph);
+            const fleet = new FleetManager(graph, renderer);
+            
+            // Add initial robots
+            const initialNode1 = graph.nodes.get('n22');
+            const robot1 = new Robot('fuzzy-waffle-40', initialNode1);
+            fleet.robots.push(robot1);
+            
+            const initialNode2 = graph.nodes.get('n26');
+            const robot2 = new Robot('shiny-pelican-71', initialNode2);
+            fleet.robots.push(robot2);
+
+            fleet.updateTable();
+        });
+    </script>
+</body>
+</html>

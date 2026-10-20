@@ -1,0 +1,568 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Warehouse Robot Simulation</title>
+    <style>
+        :root {
+            --bg-main: #111;
+            --bg-sidebar: #1a1a1a;
+            --border-color: #333;
+            --text-main: #d4d4d4;
+            --text-muted: #888;
+            --node-normal: #4b5563;
+            --node-orange: #f59e0b;
+            --node-green: #10b981;
+            --line-color: #374151;
+            --robot-color: #3b82f6;
+            --robot-stroke: #1e3a8a;
+            --selected-stroke: #ef4444;
+            --font-mono: 'Consolas', 'Courier New', monospace;
+        }
+
+        * { box-sizing: border-box; }
+
+        body {
+            margin: 0;
+            background-color: var(--bg-main);
+            color: var(--text-main);
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+            display: flex;
+            height: 100vh;
+            overflow: hidden;
+            font-size: 12px;
+        }
+
+        /* Layout */
+        .sidebar {
+            background-color: var(--bg-sidebar);
+            display: flex;
+            flex-direction: column;
+            padding: 10px;
+            z-index: 10;
+        }
+
+        .sidebar.left {
+            width: 60px;
+            border-right: 1px solid var(--border-color);
+            align-items: center;
+        }
+
+        .sidebar.right {
+            width: 320px;
+            border-left: 1px solid var(--border-color);
+        }
+
+        .main-content {
+            flex: 1;
+            position: relative;
+            background-color: var(--bg-main);
+            overflow: hidden;
+        }
+
+        canvas {
+            display: block;
+            width: 100%;
+            height: 100%;
+        }
+
+        /* UI Elements */
+        .btn {
+            background: #2a2a2a;
+            color: #ccc;
+            border: 1px solid #444;
+            padding: 6px 10px;
+            border-radius: 4px;
+            cursor: pointer;
+            font-size: 11px;
+            transition: background 0.2s;
+            text-align: left;
+            width: 100%;
+            margin-bottom: 4px;
+        }
+
+        .btn:hover { background: #333; }
+        .btn.active { background: #333; color: #fff; border-color: #555; }
+
+        .fleet-header {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            margin-bottom: 10px;
+            font-size: 13px;
+            font-weight: 600;
+        }
+
+        .fleet-controls {
+            display: flex;
+            gap: 5px;
+            margin-bottom: 15px;
+        }
+
+        .fleet-controls .btn { flex: 1; text-align: center; margin-bottom: 0; }
+
+        table {
+            width: 100%;
+            border-collapse: collapse;
+            font-size: 11px;
+            font-family: var(--font-mono);
+            margin-bottom: 10px;
+        }
+
+        th {
+            text-align: left;
+            color: var(--text-muted);
+            border-bottom: 1px solid var(--border-color);
+            padding-bottom: 4px;
+            font-weight: normal;
+        }
+
+        td {
+            padding: 6px 0;
+            border-bottom: 1px solid #2a2a2a;
+            color: #bbb;
+            cursor: pointer;
+        }
+
+        tr.selected-row td {
+            color: var(--text-main);
+            background: #2a2a2a;
+        }
+
+        #inspector {
+            margin-top: 20px;
+            border-top: 1px solid var(--border-color);
+            padding-top: 15px;
+            font-family: var(--font-mono);
+            font-size: 11px;
+            min-height: 150px;
+        }
+
+        .inspector-title {
+            color: var(--text-muted);
+            margin-bottom: 12px;
+            text-transform: uppercase;
+            font-size: 10px;
+            letter-spacing: 0.5px;
+        }
+
+        .inspector-row {
+            display: flex;
+            justify-content: space-between;
+            margin-bottom: 6px;
+        }
+
+        .inspector-label { color: #666; }
+        .inspector-value { color: #ddd; }
+
+        .no-selection {
+            color: #555;
+            font-style: italic;
+            text-align: center;
+            margin-top: 20px;
+        }
+    </style>
+</head>
+<body>
+
+    <!-- Left Sidebar -->
+    <aside class="sidebar left">
+        <button class="btn active">map</button>
+    </aside>
+
+    <!-- Main Map Area -->
+    <main class="main-content">
+        <canvas id="map-canvas"></canvas>
+    </main>
+
+    <!-- Right Sidebar -->
+    <aside class="sidebar right">
+        <div class="fleet-header">
+            <span>Fleet</span>
+        </div>
+        <div style="margin-bottom: 12px; color: #888;">queued tasks: <span id="queued-count">0</span></div>
+
+        <div class="fleet-controls">
+            <button class="btn" id="spawn-event-btn">spawn event</button>
+            <button class="btn" id="pause-events-btn">pause events</button>
+        </div>
+
+        <table>
+            <thead>
+                <tr>
+                    <th>robot</th>
+                    <th>status</th>
+                    <th>order</th>
+                    <th>goal</th>
+                    <th>errors</th>
+                </tr>
+            </thead>
+            <tbody id="fleet-tbody"></tbody>
+        </table>
+
+        <button id="add-robot-btn" class="btn" style="text-align: center; margin-bottom: 20px;">Add robot</button>
+
+        <div id="inspector">
+            <div class="inspector-title">Inspector</div>
+            <div id="inspector-content">
+                <div class="no-selection">No robot selected</div>
+            </div>
+        </div>
+    </aside>
+
+    <script>
+        /**
+         * Full-pipeline client: no local simulation — the dispatcher owns the
+         * robots. We fetch the map once, poll /api/state (AJAX), smooth robot
+         * poses in a rAF loop and draw routes + action nodes.
+         */
+        const Utils = {
+            lerp: (a, b, t) => a + (b - a) * t,
+            dist: (x1, y1, x2, y2) => Math.hypot(x2 - x1, y2 - y1),
+        };
+
+        const state = {
+            map: null,            // {bounds, nodes: [{id,x,y,type}], edges: [[a,b]]}
+            nodesById: new Map(),
+            robots: [],           // last /api/state robots
+            queuedTasks: 0,
+            autoEvents: false,
+            selected: null,       // serial
+            display: new Map(),   // serial -> {x, y} smoothed map coords
+        };
+
+        /**
+         * CANVAS RENDERER
+         */
+        class CanvasRenderer {
+            constructor(canvasId) {
+                this.canvas = document.getElementById(canvasId);
+                this.ctx = this.canvas.getContext('2d');
+                this.cellSize = 0;
+                this.offsetX = 0;
+                this.offsetY = 0;
+                this.resize();
+                window.addEventListener('resize', () => this.resize());
+            }
+
+            resize() {
+                const parent = this.canvas.parentElement;
+                this.canvas.width = parent.clientWidth;
+                this.canvas.height = parent.clientHeight;
+                this.calculateLayout();
+            }
+
+            calculateLayout() {
+                if (!state.map) return;
+                const b = state.map.bounds;
+                const padding = 60;
+                const availW = this.canvas.width - padding * 2;
+                const availH = this.canvas.height - padding * 2;
+                this.cellSize = Math.min(availW / (b.x1 - b.x0), availH / (b.y1 - b.y0));
+                this.offsetX = (this.canvas.width - (b.x1 - b.x0) * this.cellSize) / 2;
+                this.offsetY = (this.canvas.height - (b.y1 - b.y0) * this.cellSize) / 2;
+            }
+
+            toCanvas(x, y) {
+                const b = state.map.bounds;
+                return {
+                    px: this.offsetX + (x - b.x0) * this.cellSize,
+                    py: this.canvas.height - this.offsetY - (y - b.y0) * this.cellSize,
+                };
+            }
+
+            draw() {
+                this.ctx.clearRect(0, 0, this.canvas.width, this.canvas.height);
+                if (!state.map) return;
+                this.drawWalls();
+                this.drawEdges();
+                this.drawRoutes();
+                this.drawNodes();
+                this.drawRobots();
+            }
+
+            drawWalls() {
+                // solid gray walls around the map bounds (the physics walls)
+                const b = state.map.bounds;
+                const tl = this.toCanvas(b.x0, b.y1);  // top-left corner
+                const br = this.toCanvas(b.x1, b.y0);  // bottom-right corner
+                const t = 10;
+                const w = br.px - tl.px, h = br.py - tl.py;
+                this.ctx.fillStyle = '#4b5563';
+                this.ctx.fillRect(tl.px - t, tl.py - t, w + 2 * t, t);  // north
+                this.ctx.fillRect(tl.px - t, br.py, w + 2 * t, t);      // south
+                this.ctx.fillRect(tl.px - t, tl.py, t, h + 2 * t);      // west
+                this.ctx.fillRect(br.px, tl.py - t, t, h + 2 * t);      // east
+            }
+
+            drawEdges() {
+                this.ctx.strokeStyle = '#374151';
+                this.ctx.lineWidth = 6;
+                this.ctx.lineCap = 'round';
+                for (const [a, b] of state.map.edges) {
+                    const n1 = state.nodesById.get(a), n2 = state.nodesById.get(b);
+                    if (!n1 || !n2) continue;
+                    const p1 = this.toCanvas(n1.x, n1.y);
+                    const p2 = this.toCanvas(n2.x, n2.y);
+                    this.ctx.beginPath();
+                    this.ctx.moveTo(p1.px, p1.py);
+                    this.ctx.lineTo(p2.px, p2.py);
+                    this.ctx.stroke();
+                }
+            }
+
+            drawRoutes() {
+                // orange line start -> finish through all visiting nodes;
+                // nodes carrying wait/take/drop are filled orange in drawNodes
+                this.ctx.strokeStyle = 'rgba(245, 158, 11, 0.85)';
+                this.ctx.lineWidth = 4;
+                this.ctx.lineCap = 'round';
+                this.ctx.lineJoin = 'round';
+                for (const r of state.robots) {
+                    if (!r.route || r.route.length < 2) continue;
+                    this.ctx.beginPath();
+                    r.route.forEach((nid, i) => {
+                        const n = state.nodesById.get(nid);
+                        if (!n) return;
+                        const p = this.toCanvas(n.x, n.y);
+                        if (i === 0) this.ctx.moveTo(p.px, p.py);
+                        else this.ctx.lineTo(p.px, p.py);
+                    });
+                    this.ctx.stroke();
+                }
+            }
+
+            nodeColor(node, actionNodes) {
+                if (actionNodes.has(node.id)) return '#f59e0b'; // wait/take/drop action
+                if (node.type === 'target') return '#f59e0b';
+                if (node.type === 'parking') return '#10b981';
+                return '#4b5563';
+            }
+
+            drawNodes() {
+                const actionNodes = new Set(
+                    state.robots.flatMap(r => r.actionNodes || []));
+                for (const node of state.map.nodes) {
+                    const { px, py } = this.toCanvas(node.x, node.y);
+                    this.ctx.beginPath();
+                    this.ctx.arc(px, py, 16, 0, Math.PI * 2);
+                    this.ctx.fillStyle = this.nodeColor(node, actionNodes);
+                    this.ctx.fill();
+                    this.ctx.strokeStyle = '#111';
+                    this.ctx.lineWidth = 2;
+                    this.ctx.stroke();
+
+                    if (node.type !== 'path') {
+                        this.ctx.fillStyle = '#888';
+                        this.ctx.font = '12px Consolas, monospace';
+                        this.ctx.textAlign = 'center';
+                        this.ctx.fillText(node.id, px, py - 25);
+                    }
+                }
+            }
+
+            drawRobots() {
+                for (const r of state.robots) {
+                    if (r.x === null) continue;
+                    const pos = state.display.get(r.serial) || { x: r.x, y: r.y };
+                    const { px, py } = this.toCanvas(pos.x, pos.y);
+                    const selected = r.serial === state.selected;
+
+                    this.ctx.beginPath();
+                    this.ctx.arc(px, py, 14, 0, Math.PI * 2);
+                    this.ctx.fillStyle = r.status === 'offline' ? '#555' : '#3b82f6';
+                    this.ctx.fill();
+                    this.ctx.lineWidth = selected ? 4 : 2;
+                    this.ctx.strokeStyle = selected ? '#ef4444' : '#1e3a8a';
+                    this.ctx.stroke();
+
+                    // eye looks along heading
+                    const th = r.theta || 0;
+                    const ex = px + Math.cos(th) * 5, ey = py - Math.sin(th) * 5;
+                    this.ctx.beginPath();
+                    this.ctx.arc(ex, ey, 6, 0, Math.PI * 2);
+                    this.ctx.fillStyle = 'white';
+                    this.ctx.fill();
+                    this.ctx.beginPath();
+                    this.ctx.arc(ex + Math.cos(th) * 2, ey - Math.sin(th) * 2, 2.5, 0, Math.PI * 2);
+                    this.ctx.fillStyle = 'black';
+                    this.ctx.fill();
+
+                    this.ctx.fillStyle = '#999';
+                    this.ctx.font = '14px Consolas, monospace';
+                    this.ctx.textAlign = 'center';
+                    this.ctx.fillText(r.serial, px, py - 24);
+                }
+            }
+
+            getRobotAt(mouseX, mouseY) {
+                let found = null;
+                for (const r of state.robots) {
+                    if (r.x === null) continue;
+                    const pos = state.display.get(r.serial) || r;
+                    const p = this.toCanvas(pos.x, pos.y);
+                    if (Utils.dist(mouseX, mouseY, p.px, p.py) <= 16) found = r;
+                }
+                return found;
+            }
+        }
+
+        /**
+         * BACKEND CLIENT (AJAX)
+         */
+        class Backend {
+            static async get(url) {
+                const r = await fetch(url);
+                if (!r.ok) throw new Error(`${url}: ${r.status}`);
+                return r.json();
+            }
+            static async post(url, body) {
+                const r = await fetch(url, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: body === undefined ? undefined : JSON.stringify(body),
+                });
+                if (!r.ok) throw new Error(`${url}: ${r.status}`);
+                return r.status === 204 ? null : r.json();
+            }
+        }
+
+        /**
+         * APP: polling + sidebar + rAF smoothing
+         */
+        class App {
+            constructor(renderer) {
+                this.renderer = renderer;
+                this.tbody = document.getElementById('fleet-tbody');
+                this.inspectorContent = document.getElementById('inspector-content');
+                this.lastFrame = performance.now();
+                this.setupEvents();
+                this.loop = this.loop.bind(this);
+                requestAnimationFrame(this.loop);
+            }
+
+            async init() {
+                state.map = await Backend.get('/api/map');
+                state.map.edges = state.map.edges.map(e => [e.start, e.end]);
+                state.nodesById = new Map(state.map.nodes.map(n => [n.id, n]));
+                this.renderer.calculateLayout();
+                await this.poll();
+                setInterval(() => this.poll().catch(() => {}), 250);
+            }
+
+            async poll() {
+                const snap = await Backend.get('/api/state');
+                state.robots = snap.robots;
+                state.queuedTasks = snap.queuedTasks;
+                state.autoEvents = snap.autoEvents;
+                for (const r of snap.robots) {
+                    if (r.x === null) continue;
+                    if (!state.display.has(r.serial)) state.display.set(r.serial, { x: r.x, y: r.y });
+                }
+                document.getElementById('queued-count').textContent = snap.queuedTasks;
+                document.getElementById('pause-events-btn')
+                    .classList.toggle('active', snap.autoEvents);
+                this.updateTable();
+                this.updateInspector();
+            }
+
+            setupEvents() {
+                document.getElementById('spawn-event-btn').addEventListener('click', () =>
+                    Backend.post('/api/events/spawn').catch(console.error));
+                document.getElementById('pause-events-btn').addEventListener('click', async () => {
+                    await Backend.post('/api/events/auto', { enabled: !state.autoEvents })
+                        .catch(console.error);
+                    this.poll().catch(() => {});
+                });
+                document.getElementById('add-robot-btn').addEventListener('click', () =>
+                    Backend.post('/api/robots').catch(console.error));
+                this.renderer.canvas.addEventListener('click', (e) => {
+                    const rect = this.renderer.canvas.getBoundingClientRect();
+                    const hit = this.renderer.getRobotAt(e.clientX - rect.left, e.clientY - rect.top);
+                    state.selected = hit ? hit.serial : null;
+                    this.updateTable();
+                    this.updateInspector();
+                });
+            }
+
+            select(serial) {
+                state.selected = serial;
+                this.updateTable();
+                this.updateInspector();
+            }
+
+            updateInspector() {
+                const r = state.robots.find(x => x.serial === state.selected);
+                if (!r) {
+                    this.inspectorContent.innerHTML =
+                        '<div class="no-selection">No robot selected</div>';
+                    return;
+                }
+                const idx = r.route ? r.route.indexOf(r.lastNodeId) : -1;
+                const target = r.route && idx >= 0 && idx + 1 < r.route.length
+                    ? r.route[idx + 1] : '-';
+                this.inspectorContent.innerHTML = `
+                    <div class="inspector-row">
+                        <span class="inspector-label">name:</span>
+                        <span class="inspector-value">${r.serial}</span>
+                    </div>
+                    <div class="inspector-row">
+                        <span class="inspector-label">status:</span>
+                        <span class="inspector-value">${r.status}</span>
+                    </div>
+                    <div class="inspector-row">
+                        <span class="inspector-label">current:</span>
+                        <span class="inspector-value">${r.lastNodeId}</span>
+                    </div>
+                    <div class="inspector-row">
+                        <span class="inspector-label">target:</span>
+                        <span class="inspector-value">${target}</span>
+                    </div>
+                    <div class="inspector-row">
+                        <span class="inspector-label">order:</span>
+                        <span class="inspector-value">${r.orderId}</span>
+                    </div>
+                `;
+            }
+
+            updateTable() {
+                this.tbody.innerHTML = '';
+                for (const r of state.robots) {
+                    const tr = document.createElement('tr');
+                    if (r.serial === state.selected) tr.classList.add('selected-row');
+                    tr.innerHTML = `
+                        <td>${r.serial}</td>
+                        <td>${r.status}</td>
+                        <td>${r.orderId}</td>
+                        <td>${r.goal}</td>
+                        <td>${r.errors.join(', ')}</td>
+                    `;
+                    tr.addEventListener('click', () => this.select(r.serial));
+                    this.tbody.appendChild(tr);
+                }
+                if (state.selected) this.updateInspector();
+            }
+
+            loop(timestamp) {
+                const dt = Math.min(0.1, (timestamp - this.lastFrame) / 1000);
+                this.lastFrame = timestamp;
+                const k = Math.min(1, dt * 12); // pose smoothing toward latest state
+                for (const r of state.robots) {
+                    if (r.x === null) continue;
+                    const d = state.display.get(r.serial);
+                    if (d) { d.x = Utils.lerp(d.x, r.x, k); d.y = Utils.lerp(d.y, r.y, k); }
+                }
+                this.renderer.draw();
+                requestAnimationFrame(this.loop);
+            }
+        }
+
+        window.addEventListener('load', async () => {
+            const renderer = new CanvasRenderer('map-canvas');
+            const app = new App(renderer);
+            await app.init().catch(err => console.error('init failed', err));
+        });
+    </script>
+</body>
+</html>

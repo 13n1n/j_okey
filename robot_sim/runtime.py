@@ -1,0 +1,96 @@
+"""Robot runtime: shared sim world+agent with an embedded MQTT client.
+
+ROS-free so it is unit-testable anywhere; robot_sim/node.py is the thin
+rclpy shell around this. One process, one container: VDA5050 orders arrive
+on uagv/<serial>/order, states leave on uagv/<serial>/state.
+"""
+from __future__ import annotations
+
+import json
+import threading
+import time
+
+from sim.agent import RobotAgent
+from sim.models import MapGraph
+from sim.vda5050 import Order, State
+from sim.world import Body, PhysicalWorld
+
+try:
+    import paho.mqtt.client as mqtt  # only needed for real deployments
+except ImportError:  # pragma: no cover - tests inject fakes
+    mqtt = None  # type: ignore[assignment]
+
+
+class RobotRuntime:
+    def __init__(self, serial: str, map_file: str, init_x: float, init_y: float,
+                 mqtt_host: str = "mosquitto", mqtt_port: int = 1883, client=None):
+        self.serial = serial
+        self.map = MapGraph.load(map_file)
+        self.world = PhysicalWorld(self.map.bounds)
+        self.body = self.world.add_body(Body(init_x, init_y))
+        nearest = min(self.map.nodes,
+                      key=lambda n: (n.x - init_x) ** 2 + (n.y - init_y) ** 2)
+        self.agent = RobotAgent(serial, self.body, self._publish_state)
+        self.agent.set_last_known_node(nearest.id)
+        self._lock = threading.Lock()
+        self._host, self._port = mqtt_host, mqtt_port
+        self._external = client is not None
+        if client is not None:
+            self._client = client
+        else:
+            assert mqtt is not None, "paho-mqtt not installed"
+            self._client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=serial)
+
+    # --- lifecycle ---------------------------------------------------------
+    def start(self) -> None:
+        if self._external:
+            return
+        self._client.on_connect = self._on_connect
+        self._client.on_message = self._on_message
+        # the broker may come up after us (pod startup order): retry briefly
+        last_error: Exception | None = None
+        for _ in range(30):
+            try:
+                self._client.connect(self._host, self._port)
+                self._client.loop_start()
+                return
+            except Exception as e:  # noqa: BLE001 - keep retrying any socket error
+                last_error = e
+                time.sleep(1.0)
+        raise RuntimeError(f"cannot reach MQTT broker at {self._host}:{self._port}: {last_error}")
+
+    def stop(self) -> None:
+        if not self._external and self._client is not None:
+            self._client.loop_stop()
+            self._client.disconnect()
+
+    def _on_connect(self, client, userdata, flags, reason_code, properties=None) -> None:
+        client.subscribe(f"uagv/{self.serial}/order", qos=1)
+
+    def _on_message(self, client, userdata, msg) -> None:
+        self.on_wire_order(msg.payload)
+
+    # --- wire ---------------------------------------------------------------
+    def on_wire_order(self, payload: bytes | str) -> None:
+        """Entry point for validated VDA5050 order JSON from the broker."""
+        try:
+            order = Order.model_validate_json(payload)
+        except Exception:
+            return  # malformed wire data must never kill the callback thread
+        with self._lock:
+            self.agent.receive_order(self.serial, order)
+
+    def _publish_state(self, state: State) -> None:
+        assert self._client is not None, "start() before ticking"
+        self._client.publish(
+            f"uagv/{self.serial}/state",
+            state.model_dump_json(by_alias=True, exclude_none=True), qos=1)
+
+    # --- simulation -----------------------------------------------------------
+    def tick(self, dt: float) -> None:
+        with self._lock:
+            self.world.step(dt)
+            self.agent.tick(dt)
+
+    def status_json(self) -> str:
+        return json.dumps(self.agent.build_state().wire())
