@@ -8,7 +8,7 @@ from pydantic import BaseModel, field_validator
 
 from lib.models import ACTIONS
 from server.dispatcher import Dispatcher
-from server.robots_factory import RobotFactory
+from server.robots_factory import PodmanRobotFactory
 
 router = APIRouter(prefix="/api")
 
@@ -24,7 +24,7 @@ def dispatcher(request: Request) -> Dispatcher:
 D = Depends(dispatcher)
 
 
-def factory(request: Request) -> RobotFactory:
+def factory(request: Request) -> PodmanRobotFactory:
     return request.app.state.factory
 
 

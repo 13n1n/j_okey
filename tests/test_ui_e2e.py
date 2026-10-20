@@ -1,4 +1,6 @@
-"""Browser-level check of the full pipeline UI (canvas, AJAX, buttons)."""
+"""Browser-level check of the full pipeline UI (canvas, AJAX, buttons).
+Robots are the conftest fakes; the out-of-scope container/MQTT layer is
+replaced, the server itself is real (uvicorn in a thread)."""
 import uuid
 
 import pytest
@@ -6,9 +8,7 @@ import pytest
 pytest.importorskip("playwright.sync_api")
 from playwright.sync_api import sync_playwright  # noqa: E402
 
-from fastapi.testclient import TestClient  # noqa: E402
-
-from server.main import create_app  # noqa: E402
+from tests.conftest import install_fake_robots  # noqa: E402
 
 
 @pytest.fixture(scope="module")
@@ -16,15 +16,18 @@ def base_url():
     import threading
 
     import uvicorn
-    app = create_app(sim_mode="local", name=f"e2e-{uuid.uuid4().hex[:6]}")
-    config = uvicorn.Config(app, host="127.0.0.1", port=0, log_level="warning")
-    server = uvicorn.Server(config)
-    thread = threading.Thread(target=server.run, daemon=True)
-    thread.start()
-    while not server.started:
-        thread.join(0.05)
-    yield f"http://127.0.0.1:{server.servers[0].sockets[0].getsockname()[1]}"
-    server.should_exit = True
+    from _pytest.monkeypatch import MonkeyPatch
+
+    with MonkeyPatch.context() as mp:
+        app = install_fake_robots(mp, f"e2e-{uuid.uuid4().hex[:6]}")
+        config = uvicorn.Config(app, host="127.0.0.1", port=0, log_level="warning")
+        server = uvicorn.Server(config)
+        thread = threading.Thread(target=server.run, daemon=True)
+        thread.start()
+        while not server.started:
+            thread.join(0.05)
+        yield f"http://127.0.0.1:{server.servers[0].sockets[0].getsockname()[1]}"
+        server.should_exit = True
 
 
 def test_ui_full_pipeline(base_url):
@@ -36,9 +39,10 @@ def test_ui_full_pipeline(base_url):
         page.on("pageerror", lambda e: errors.append(str(e)))
         page.goto(base_url, wait_until="domcontentloaded")  # app polls -> never networkidle
 
-        # fleet table shows the two startup robots
+        # fleet starts empty; add one robot through the real button
+        page.click("#add-robot-btn")
         page.wait_for_function(
-            "() => document.querySelectorAll('#fleet-tbody tr').length === 2", timeout=10000)
+            "() => document.querySelectorAll('#fleet-tbody tr').length === 1", timeout=10000)
 
         # canvas is painted (map edges/nodes render)
         painted = page.evaluate("""() => {
@@ -54,7 +58,6 @@ def test_ui_full_pipeline(base_url):
             "() => fetch('/api/state').then(r => r.json()).then(d => "
             "d.robots.some(x => x.route.length > 1))", timeout=10000)
 
-        # orange pixels present (route line / action nodes are #f59e0b)
         orange = page.evaluate("""() => {
             const c = document.getElementById('map-canvas');
             const d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data;
@@ -65,10 +68,7 @@ def test_ui_full_pipeline(base_url):
         }""")
         assert orange > 50
 
-        # queued counter reacts; add robot works; selection works
-        page.click("#add-robot-btn")
-        page.wait_for_function(
-            "() => document.querySelectorAll('#fleet-tbody tr').length === 3", timeout=10000)
+        # selection works
         page.click("#fleet-tbody tr:first-child td")
         assert "name:" in page.inner_text("#inspector-content")
 

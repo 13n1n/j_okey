@@ -1,0 +1,43 @@
+# One-command demo (prereq: systemctl --user enable --now podman.socket):
+#   podman compose --profile robot build   # builds dispatch AND robot images
+#   podman compose up -d                   # mosquitto + web server only
+# Robots are spawned from the UI ("Add robot") or the API — the server
+# starts each one as a j_okey-labelled container through the rootless
+# podman socket.
+name: j_okey
+
+networks:
+  fleet:
+    name: j_okey
+
+services:
+  mosquitto:
+    image: docker.io/eclipse-mosquitto:2
+    volumes:
+      - ./mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
+
+  server:
+    build:
+      context: .
+      target: dispatch
+    image: j_okey/dispatch:latest
+    ports:
+      - "8501:8501"
+    environment:
+      MQTT_HOST: mosquitto
+      NET_NAME: j_okey
+      ROBOT_IMAGE: j_okey/ros:jazzy
+      PODMAN_URL: unix:///run/podman/podman.sock
+    volumes:
+      - ${XDG_RUNTIME_DIR:-/run/user/1000}/podman/podman.sock:/run/podman/podman.sock
+    depends_on:
+      - mosquitto
+
+  # Template only: builds/tags the robot image for the server to run later.
+  # The profile keeps `compose up` from ever starting a ghost robot here.
+  robot:
+    build:
+      context: .
+      target: robot
+    image: j_okey/ros:jazzy
+    profiles: ["robot"]

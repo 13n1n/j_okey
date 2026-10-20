@@ -1,11 +1,9 @@
-import math
 import uuid
 
 import pytest
 
 from lib.models import MapGraph, Task
-from lib.rpc import State
-from lib.world import TICK
+from lib.rpc import AgvPosition, State
 from server.dispatcher import Dispatcher
 from server.transport import MemoryTransport
 
@@ -14,6 +12,26 @@ MAP = MapGraph.load("map/normal.json")
 
 def make_dispatcher() -> Dispatcher:
     return Dispatcher(f"test-{uuid.uuid4().hex[:6]}", MAP, MemoryTransport())
+
+
+def add_robot(d: Dispatcher, serial: str, node_id: str = "n22") -> None:
+    """Register a robot and feed its first idle State (as a real one would
+    report over MQTT after startup)."""
+    node = MAP.node(node_id)
+    d.register(serial, node_id)
+    d._on_state(serial, State(serial_number=serial, last_node_id=node_id,
+                              agv_position=AgvPosition(x=node.x, y=node.y,
+                                                       theta=0.0)))
+
+
+def report(d: Dispatcher, serial: str, program_id: str = "",
+           node_id: str = "n22") -> None:
+    """Feed one State for `serial` (program echo / progress / completion)."""
+    node = MAP.node(node_id)
+    d._on_state(serial, State(serial_number=serial, program_id=program_id,
+                              last_node_id=node_id,
+                              agv_position=AgvPosition(x=node.x, y=node.y,
+                                                       theta=0.0)))
 
 
 def _task(node: str, priority: int, seq: int) -> Task:
@@ -67,9 +85,10 @@ def test_register_then_states_update_record():
     d = make_dispatcher()
     d.register("r1", "n22")
     assert d.serials() == ["r1"]
-    d._on_state("r1", State(serial_number="r1", last_node_id="n22"))
     snap = d.snapshot()["robots"][0]
-    assert snap["serial"] == "r1" and snap["lastNodeId"] == "n22"
+    assert snap["status"] == "offline"  # registered but no telemetry yet
+    d._on_state("r1", State(serial_number="r1", last_node_id="n22"))
+    assert d.snapshot()["robots"][0]["lastNodeId"] == "n22"
 
 
 def test_compile_rotations_and_moves():
@@ -91,56 +110,65 @@ def test_compile_straight_no_rotate():
     assert [p.op for p in program.parts] == ["move"]
 
 
-def test_serial_assignment_single_active():
+def test_task_assigned_on_submit_to_idle_robot():
     d = make_dispatcher()
-    d.spawn_local_robot("r1", "n22")
-    d.spawn_local_robot("r2", "n26")
-    t1 = d.submit_task("n00", priority=0)
-    t2 = d.submit_task("n01", priority=0)
-    d.tick(TICK)
-    assert t1.status == "active"
-    assert t2.status == "queued"
-    active = [r for r in d.snapshot()["robots"] if r["programId"] != "-"]
-    assert len(active) == 1  # strictly one program in the fleet
+    add_robot(d, "r1", "n22")
+    t = d.submit_task("n00")
+    assert t.status == "active" and t.assigned_to == "r1"
+    assert d.snapshot()["activeTask"] == t.id
 
 
-def test_robot_reaches_goal_and_next_starts():
+def test_queued_until_a_robot_reports_idle():
     d = make_dispatcher()
-    d.spawn_local_robot("r1", "n22")
+    t = d.submit_task("n00")  # no robot yet
+    assert t.status == "queued"
+    add_robot(d, "r1", "n22")  # first telemetry triggers assignment
+    assert t.status == "active"
+
+
+def test_assigns_to_any_idle_robot():
+    d = make_dispatcher()
+    add_robot(d, "r1", "n22")
+    add_robot(d, "r2", "n26")
     t1 = d.submit_task("n00")
+    report(d, "r1", program_id=t1.id)  # r1 echoes acceptance -> busy
     t2 = d.submit_task("n01")
-    for _ in range(int(30 / TICK)):
-        d.tick(TICK)
-        if t2.status == "done":
-            break
+    report(d, "r2", program_id=t2.id)  # r2 echoes acceptance -> busy
+    assert t1.assigned_to == "r1" and t2.assigned_to == "r2"
+    assert all(r["programId"] != "-" for r in d.snapshot()["robots"])
+
+
+def test_completion_finishes_task_and_frees_robot():
+    d = make_dispatcher()
+    add_robot(d, "r1", "n22")
+    t1 = d.submit_task("n00")
+    report(d, "r1", program_id=t1.id)  # accepted
+    report(d, "r1", program_id="", node_id="n00")  # finished at the goal
     assert t1.status == "done"
-    assert t2.status == "done"
-    assert d.snapshot()["queuedTasks"] == 0
+    assert d.snapshot()["activeTask"] is None
+    t2 = d.submit_task("n01")
+    assert t2.status == "active"  # r1 idle again -> reassigned
 
 
 def test_priority_pick_first():
     d = make_dispatcher()
-    d.spawn_local_robot("r1", "n22")
     low = d.submit_task("n00", priority=0)
     high = d.submit_task("n01", priority=9)
-    d.tick(TICK)
-    assert high.status == "active"
+    assert low.status == high.status == "queued"  # nobody to run them yet
+    add_robot(d, "r1", "n22")  # one robot reports idle
+    assert high.status == "active" and high.assigned_to == "r1"
     assert low.status == "queued"
 
 
 def test_snapshot_tail_shrinks_and_goal_orange():
     d = make_dispatcher()
-    d.spawn_local_robot("r1", "n22")
-    d.submit_task("n00", action="wait", duration=1.0, priority=5)
-    d.tick(TICK)
+    add_robot(d, "r1", "n22")
+    t = d.submit_task("n00", action="wait", duration=1.0, priority=5)
+    report(d, "r1", program_id=t.id)
     full = d.snapshot()["robots"][0]["route"]
     assert full[0] == "n22" and full[-1] == "n00"
     assert d.snapshot()["robots"][0]["actionNodes"] == ["n00"]
-    for _ in range(int(10 / TICK)):
-        d.tick(TICK)
-        robot = d.snapshot()["robots"][0]
-        if robot["lastNodeId"] not in ("n22",):  # passed at least one node
-            break
+    report(d, "r1", program_id=t.id, node_id="n12")  # passed at least one node
     robot = d.snapshot()["robots"][0]
     assert robot["route"][0] == robot["lastNodeId"]  # tail dropped
     assert len(robot["route"]) < len(full)
@@ -149,29 +177,28 @@ def test_snapshot_tail_shrinks_and_goal_orange():
 
 def test_remove_robot_cancels_task_and_clears_fleet():
     d = make_dispatcher()
-    d.spawn_local_robot("r1", "n22")
-    d.spawn_local_robot("r2", "n26")
+    add_robot(d, "r1", "n22")
+    add_robot(d, "r2", "n26")
     t = d.submit_task("n00")
-    d.tick(TICK)
+    report(d, "r1", program_id=t.id)
     assert t.status == "active"
     assert d.remove_robot("r1") is True
     assert d.remove_robot("r1") is False
     assert d.serials() == ["r2"]
     assert d._active_task_id is None
     assert t.status == "cancelled"
-    assert len(d.world.bodies) == 1  # r1's body torn out of the world
 
 
 def test_duplicate_serial_rejected():
     d = make_dispatcher()
-    d.spawn_local_robot("r1", "n22")
+    d.register("r1", "n22")
     with pytest.raises(ValueError):
         d.register("r1", "n26")
 
 
 def test_auto_events():
     d = make_dispatcher()
-    d.spawn_local_robot("r1", "n22")
+    add_robot(d, "r1", "n22")
     d.auto_events = True
-    d.tick(TICK)
+    report(d, "r1")  # any idle state with an empty queue spawns an event
     assert len(d.queued()) + (1 if d.snapshot()["activeTask"] else 0) >= 1

@@ -1,7 +1,7 @@
 """Transports carry RPC programs (dispatcher -> robot) and State messages
-(robot -> dispatcher). MemoryTransport wires everything in-process (local
-sim, tests); MqttTransport does the same over an MQTT broker (deployed
-mode) — dispatcher code never knows which one.
+(robot -> dispatcher). MemoryTransport wires everything in-process (tests);
+MqttTransport does the same over an MQTT broker (production) — dispatcher
+code never knows which one.
 """
 from __future__ import annotations
 

@@ -1,0 +1,27 @@
+[project]
+name = "j-okey"
+version = "0.1.0"
+description = "Warehouse robot fleet dispatcher: FastAPI + VDA5050-style MQTT; robots are ROS 2 Jazzy containers"
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.30",
+    "pydantic>=2,<3",
+    "paho-mqtt>=2.1,<3",
+    "python-singleton-metaclasses>=0.2",
+]
+
+[dependency-groups]
+robot = [
+    # robot_sim containers: only lib/ + MQTT, no web stack
+    "paho-mqtt>=2.1,<3",
+    "pydantic>=2,<3",
+]
+dev = [
+    "pytest>=8",
+    "httpx>=0.27",
+    "playwright>=1.45",
+]
+
+[tool.uv]
+package = false

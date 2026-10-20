@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Warehouse Robot Simulation</title>
+    <title>Warehouse Robot Fleet</title>
     <style>
         :root {
             --bg-main: #111;
@@ -213,12 +213,11 @@
 
     <script>
         /**
-         * Full-pipeline client: no local simulation — the dispatcher owns the
-         * robots. We fetch the map once, poll /api/state (AJAX), smooth robot
-         * poses in a rAF loop and draw routes + action nodes.
+         * Telemetry client: robots are simulated in their own containers and
+         * report over MQTT; we fetch the map once, poll /api/state (AJAX)
+         * and draw each robot at its last reported pose — no interpolation.
          */
         const Utils = {
-            lerp: (a, b, t) => a + (b - a) * t,
             dist: (x1, y1, x2, y2) => Math.hypot(x2 - x1, y2 - y1),
         };
 
@@ -229,7 +228,6 @@
             queuedTasks: 0,
             autoEvents: false,
             selected: null,       // serial
-            display: new Map(),   // serial -> {x, y} smoothed map coords
         };
 
         /**
@@ -365,8 +363,7 @@
             drawRobots() {
                 for (const r of state.robots) {
                     if (r.x === null) continue;
-                    const pos = state.display.get(r.serial) || { x: r.x, y: r.y };
-                    const { px, py } = this.toCanvas(pos.x, pos.y);
+                    const { px, py } = this.toCanvas(r.x, r.y);
                     const selected = r.serial === state.selected;
 
                     this.ctx.beginPath();
@@ -400,8 +397,7 @@
                 let found = null;
                 for (const r of state.robots) {
                     if (r.x === null) continue;
-                    const pos = state.display.get(r.serial) || r;
-                    const p = this.toCanvas(pos.x, pos.y);
+                    const p = this.toCanvas(r.x, r.y);
                     if (Utils.dist(mouseX, mouseY, p.px, p.py) <= 16) found = r;
                 }
                 return found;
@@ -429,14 +425,13 @@
         }
 
         /**
-         * APP: polling + sidebar + rAF smoothing
+         * APP: polling + sidebar + rAF redraw
          */
         class App {
             constructor(renderer) {
                 this.renderer = renderer;
                 this.tbody = document.getElementById('fleet-tbody');
                 this.inspectorContent = document.getElementById('inspector-content');
-                this.lastFrame = performance.now();
                 this.setupEvents();
                 this.loop = this.loop.bind(this);
                 requestAnimationFrame(this.loop);
@@ -444,7 +439,7 @@
 
             async init() {
                 state.map = await Backend.get('/api/map');
-                state.map.edges = state.map.edges.map(e => [e.start, e.end]);
+                state.map.edges = state.map.edges.map(e => [e.start.id, e.end.id]);
                 state.nodesById = new Map(state.map.nodes.map(n => [n.id, n]));
                 this.renderer.calculateLayout();
                 await this.poll();
@@ -456,10 +451,6 @@
                 state.robots = snap.robots;
                 state.queuedTasks = snap.queuedTasks;
                 state.autoEvents = snap.autoEvents;
-                for (const r of snap.robots) {
-                    if (r.x === null) continue;
-                    if (!state.display.has(r.serial)) state.display.set(r.serial, { x: r.x, y: r.y });
-                }
                 document.getElementById('queued-count').textContent = snap.queuedTasks;
                 document.getElementById('pause-events-btn')
                     .classList.toggle('active', snap.autoEvents);
@@ -553,15 +544,7 @@
                 if (state.selected) this.updateInspector();
             }
 
-            loop(timestamp) {
-                const dt = Math.min(0.1, (timestamp - this.lastFrame) / 1000);
-                this.lastFrame = timestamp;
-                const k = Math.min(1, dt * 12); // pose smoothing toward latest state
-                for (const r of state.robots) {
-                    if (r.x === null) continue;
-                    const d = state.display.get(r.serial);
-                    if (d) { d.x = Utils.lerp(d.x, r.x, k); d.y = Utils.lerp(d.y, r.y, k); }
-                }
+            loop() {
                 this.renderer.draw();
                 requestAnimationFrame(this.loop);
             }

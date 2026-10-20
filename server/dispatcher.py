@@ -1,13 +1,15 @@
 """Dispatcher: part of the web server, a memoized singleton managing all
-robots and the prioritized task queue.
+robots and the prioritized task queue. Robots live elsewhere (ROS2 pods)
+and report over MQTT; this class only sends programs and tracks the last
+State each robot reported.
 
-Assignment algorithm (v0.1): strictly serial — one active program in the
-whole fleet. The queue is a queue.PriorityQueue of comparable Tasks (priority
-desc, FIFO within a priority); cancelled entries are skipped lazily.
+Assignment is event-driven: a new task or an incoming idle State hands
+queued work to any connected idle robot (priority desc, FIFO within a
+priority; cancelled entries are skipped lazily).
 
-No persistent state: everything lives in RAM. Only robots this process
-created (startup locals, POST /api/robots) are tracked — State messages from
-unknown serials are ignored, so no ghosts survive a server restart.
+No persistent state: everything lives in RAM. Only robots registered via
+the API are tracked — State messages from unknown serials are ignored, so
+no ghosts survive a server restart.
 """
 from __future__ import annotations
 
@@ -20,11 +22,9 @@ import time
 
 from pysingleton import PyMemoized
 
-from lib.agent import RobotAgent
-from lib.graph import Graph, PathNotFound
-from lib.models import ACTIONS, MapGraph, Task
+from lib.models import ACTIONS, MapGraph, PathNotFound, Task
 from lib.rpc import AgvPosition, Part, Program, State
-from lib.world import Body, PhysicalWorld, angle_diff
+from lib.world import angle_diff
 from server.transport import Transport
 
 CONNECTED_TIMEOUT = 2.0  # s without a state -> robot counts as offline
@@ -56,10 +56,7 @@ class Dispatcher(metaclass=PyMemoized):
     def __init__(self, name: str, map_graph: MapGraph, transport: Transport) -> None:
         self.name = name
         self.map = map_graph
-        self.graph = Graph(map_graph)
         self.transport = transport
-        self.world = PhysicalWorld(map_graph.bounds)
-        self._agents: dict[str, RobotAgent] = {}
         self._records: dict[str, RobotRecord] = {}
         self._tasks: dict[str, Task] = {}  # every task ever submitted (id -> Task)
         self._queue: queue.PriorityQueue = queue.PriorityQueue()
@@ -72,7 +69,8 @@ class Dispatcher(metaclass=PyMemoized):
 
     # --- robots ---------------------------------------------------------------
     def register(self, serial: str, node_id: str) -> RobotRecord:
-        """Track a robot (e.g. a freshly spawned pod) before its first state."""
+        """Track a robot (e.g. a freshly spawned container) before its first
+        State; it shows as offline until telemetry arrives."""
         with self._lock:
             if serial in self._records:
                 raise ValueError(f"robot {serial!r} already exists")
@@ -80,20 +78,8 @@ class Dispatcher(metaclass=PyMemoized):
             record = self._records[serial] = RobotRecord(serial, node_id, node.x, node.y)
             return record
 
-    def spawn_local_robot(self, serial: str, node_id: str) -> None:
-        with self._lock:
-            node = self.map.node(node_id)
-            body = self.world.add_body(Body(node.x, node.y))
-            agent = RobotAgent(serial, body, self.map,
-                               lambda st: self.transport.publish_state(serial, st))
-            agent.set_last_known_node(node_id)
-            self._agents[serial] = agent
-            record = self.register(serial, node_id)
-            record.apply(agent.build_state())
-            self.transport.register_robot(serial, agent.receive_program)  # type: ignore[arg-type]
-
     def remove_robot(self, serial: str) -> bool:
-        """Forget a robot; local agents/bodies are torn out of the world too."""
+        """Forget a robot; the container teardown is the factory's job."""
         with self._lock:
             record = self._records.get(serial)
             if record is None:
@@ -103,9 +89,6 @@ class Dispatcher(metaclass=PyMemoized):
             self.transport.publish_program(serial, Program(program_id="", serial_number=serial))
             self.transport.unregister_robot(serial)
             self._records.pop(serial, None)
-            agent = self._agents.pop(serial, None)
-            if agent is not None:
-                self.world.bodies.remove(agent.body)
             return True
 
     def serials(self) -> list[str]:
@@ -115,7 +98,7 @@ class Dispatcher(metaclass=PyMemoized):
         with self._lock:
             record = self._records.get(serial)
             if record is None:
-                return  # unknown serial (server restarted, pod left over): ignore
+                return  # unknown serial (server restarted, container left over): ignore
             prev_program = record.state.program_id
             record.apply(state)
             if prev_program and not state.program_id:  # program finished or cancelled
@@ -126,6 +109,11 @@ class Dispatcher(metaclass=PyMemoized):
                 record.program = None
                 if task is not None and self._active_task_id == task.id:
                     self._active_task_id = None
+            if not state.program_id:  # robot is idle: maybe hand it work
+                if (self.auto_events and not self.queued()
+                        and self._active_task_id is None):
+                    self.spawn_random_event()  # -> submit_task -> _assign
+                self._assign()
 
     # --- tasks ------------------------------------------------------------------
     def submit_task(self, node: str, priority: int = 0,
@@ -135,6 +123,7 @@ class Dispatcher(metaclass=PyMemoized):
         with self._lock:
             self._tasks[task.id] = task
             self._queue.put(task)
+            self._assign()
         return task
 
     def spawn_random_event(self) -> Task:
@@ -196,7 +185,7 @@ class Dispatcher(metaclass=PyMemoized):
         parts: list[Part] = []
         heading %= 2 * math.pi
         prev = start_node
-        for node_id in self.graph.shortest_path(start_node, task.node)[1:]:
+        for node_id in self.map.shortest_path(start_node, task.node)[1:]:
             nxt = self.map.node(node_id)
             bearing = math.atan2(nxt.y - self.map.node(prev).y, nxt.x - self.map.node(prev).x)
             deg = math.degrees(angle_diff(bearing, heading))
@@ -210,23 +199,16 @@ class Dispatcher(metaclass=PyMemoized):
         return Program(program_id=task.id, priority=task.priority,
                        serial_number=serial, parts=parts)
 
-    # --- main loop -----------------------------------------------------------------
-    def tick(self, dt: float) -> None:
-        with self._lock:
-            if self.auto_events and not self.queued() and self._active_task_id is None:
-                self.spawn_random_event()
-            self.world.step(dt)
-            for agent in self._agents.values():
-                agent.tick(dt)
-            if not self._queue.empty():
-                self._assign()
-
+    # --- assignment ----------------------------------------------------------------
     def _assign(self) -> None:
+        """Hand queued tasks to idle robots; caller must hold the lock."""
+        assigned: set[str] = set()
         while True:
             task = self._next_task()
             if task is None:
                 return
-            robot = next((r for r in (self._records[s] for s in self.serials()) if r.idle()), None)
+            robot = next((r for r in (self._records[s] for s in self.serials())
+                          if r.idle() and r.serial not in assigned), None)
             if robot is None:
                 self._queue.put(task)  # nobody idle: back in the queue
                 return
@@ -243,7 +225,7 @@ class Dispatcher(metaclass=PyMemoized):
             robot.task_id = task.id
             self._active_task_id = task.id
             self.transport.publish_program(robot.serial, program)
-            return
+            assigned.add(robot.serial)
 
     # --- snapshots -------------------------------------------------------------------
     def robot_status(self, record: RobotRecord) -> str:
@@ -304,8 +286,3 @@ class Dispatcher(metaclass=PyMemoized):
                 "activeTask": self._active_task_id,
                 "robots": robots,
             }
-
-
-def angle_wrap(a: float) -> float:
-    """Wrap radians to (-pi, pi]."""
-    return (a + math.pi) % (2 * math.pi) - math.pi

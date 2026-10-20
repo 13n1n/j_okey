@@ -15,13 +15,17 @@ Approach choices worth mentioning:
   completion events re-anchor the schedule to reality. Replaced an
   earlier sliding-window claim design that raced at junctions.
 - Skipped Gazebo deliberately: every readiness criterion is about routing
-  and fleet behavior, so a kinematic ROS 2 node + VDA5050 MQTT spends
-  the effort where the assignment scores it.
-- Each robot is a real ROS 2 Jazzy pod (rclpy, std_msgs/geometry_msgs, DDS
-  scoped to the pod), bridged to mosquitto through a per-robot gateway
-  node - the same split a real AGV fleet would have.
+  and fleet behavior, so a kinematic ROS 2 node + VDA5050 MQTT spends the
+  effort where the assignment scores it.
+- Each robot is a real ROS 2 Jazzy container (rclpy, std_msgs/geometry_msgs,
+  DDS scoped to the container) with the MQTT client embedded in-process -
+  the same split a real AGV fleet would have. The server itself simulates
+  nothing: it only sends programs, gathers telemetry and renders each
+  robot's last reported pose.
 - The orchestrator is plain Python over MQTT (the spec allows it) and talks
-  to the host podman socket to spawn/kill robot pods at runtime.
+  to the host podman socket to spawn/kill robot containers at runtime;
+  deployment is a single compose.yaml (mosquitto + web server; robots are
+  spawned on demand from the UI).
 
 What I would add next: proper VDA5050 order stitching (base + horizon),
 fairness-aware planning priorities, and replayable integration tests

@@ -1,28 +1,3 @@
-import uuid
-
-import pytest
-from fastapi.testclient import TestClient
-
-from lib.world import TICK
-from server.main import create_app
-
-
-@pytest.fixture
-def app():
-    return create_app(sim_mode="local", name=f"api-{uuid.uuid4().hex[:6]}")
-
-
-@pytest.fixture
-def client(app):
-    with TestClient(app) as c:
-        yield c
-
-
-def tick(app, count=1):
-    for _ in range(count):
-        app.state.dispatcher.tick(TICK)
-
-
 def test_index_served(client):
     r = client.get("/")
     assert r.status_code == 200
@@ -34,23 +9,37 @@ def test_map(client):
     assert len(body["nodes"]) == 31 and len(body["edges"]) == 38
 
 
-def test_state_startup_robots(client):
-    serials = [x["serial"] for x in client.get("/api/state").json()["robots"]]
-    assert serials == ["fuzzy-waffle-40", "shiny-pelican-71"]
+def test_state_fleet_starts_empty(client):
+    assert client.get("/api/state").json()["robots"] == []
 
 
-def test_spawn_event_assigns(client, app):
-    assert client.post("/api/events/spawn").status_code == 201
-    tick(app, 3)
+def test_add_robot_appear_and_remove(client):
+    r = client.post("/api/robots")
+    assert r.status_code == 201
+    serial = r.json()["serial"]
     snap = client.get("/api/state").json()
-    assert any(x["status"] == "moving" for x in snap["robots"])
+    robot = next(x for x in snap["robots"] if x["serial"] == serial)
+    assert robot["status"] == "idle"  # fake robot reports immediately
+
+    assert client.delete(f"/api/robots/{serial}").status_code == 204
+    assert serial not in [x["serial"] for x in client.get("/api/state").json()["robots"]]
+    assert client.delete(f"/api/robots/{serial}").status_code == 404
+
+
+def test_spawn_event_assigns(client):
+    client.post("/api/robots")
+    assert client.post("/api/events/spawn").status_code == 201
+    snap = client.get("/api/state").json()
+    robot = next(x for x in snap["robots"] if x["programId"] != "-")
+    assert robot["status"] == "moving"
+    assert len(robot["route"]) >= 2  # orange route is visible
 
 
 def test_task_submit_queue_delete(client):
     t = client.post("/api/tasks", json={
         "node": "n00", "action": "wait", "duration": 1.0, "priority": 1,
     }).json()
-    assert t["status"] == "queued"
+    assert t["status"] == "queued"  # no robot yet
     q = client.get("/api/queue").json()
     assert q[0]["id"] == t["id"]
     assert client.delete(f"/api/queue/{t['id']}").status_code == 204
@@ -63,42 +52,31 @@ def test_task_validation(client):
     assert client.post("/api/tasks", json={"node": "n00", "action": "dance"}).status_code == 422
 
 
-def test_add_and_remove_robot(client, app):
-    r = client.post("/api/robots")
-    assert r.status_code == 201
-    serial = r.json()["serial"]
-    assert serial in [x["serial"] for x in client.get("/api/state").json()["robots"]]
-
-    assert client.delete(f"/api/robots/{serial}").status_code == 204
-    tick(app, 1)
-    assert serial not in [x["serial"] for x in client.get("/api/state").json()["robots"]]
-    assert client.delete(f"/api/robots/{serial}").status_code == 404
-    # world body count dropped back to the two startup robots
-    assert len(app.state.dispatcher.world.bodies) == 2
-
-
-def test_auto_events_toggle(client, app):
+def test_auto_events_toggle(client):
     r = client.post("/api/events/auto", json={"enabled": True})
     assert r.json() == {"autoEvents": True}
-    tick(app, 2)
     assert client.get("/api/state").json()["autoEvents"] is True
     client.post("/api/events/auto", json={"enabled": False})
 
 
 def test_cancel_program(client, app):
+    client.post("/api/robots")
     client.post("/api/tasks", json={"node": "n00"})
-    tick(app, 3)
     snap = client.get("/api/state").json()
     busy = next(x for x in snap["robots"] if x["programId"] != "-")
     assert client.post(f"/api/robots/{busy['serial']}/orders/cancel").status_code == 200
-    tick(app, 3)
     snap = client.get("/api/state").json()
-    assert all(x["programId"] == "-" for x in snap["robots"])
-    assert client.post("/api/robots/fuzzy-waffle-40/orders/cancel").status_code == 404
+    assert all(x["programId"] == "-" for x in snap["robots"])  # cancel echoed
+    assert client.post(f"/api/robots/{busy['serial']}/orders/cancel").status_code == 404
 
 
-def test_robot_reaches_goal_via_api(client, app):
-    client.post("/api/tasks", json={"node": "n00", "priority": 9})
-    tick(app, int(20 / TICK))
+def test_robot_completion_finishes_task_via_api(client, app):
+    client.post("/api/robots")
+    t = client.post("/api/tasks", json={"node": "n00", "priority": 9}).json()
+    robot = next(x for x in client.get("/api/state").json()["robots"]
+                 if x["programId"] != "-")
+    app.state.factory.robots[robot["serial"]].finish("n00")  # robot-side mock
+    hist = {x["id"]: x for x in client.get("/api/tasks").json()}
+    assert hist[t["id"]]["status"] == "done"
     snap = client.get("/api/state").json()
-    assert any(x["status"] in ("moving", "idle", "waiting") for x in snap["robots"])
+    assert all(x["status"] in ("idle", "offline") for x in snap["robots"])
