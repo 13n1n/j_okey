@@ -2,13 +2,16 @@
 
 - **Physics**: kinematic point-ish box; contact = stop, no dynamics, no
   Gazebo. Manual control can leave the guide path (bounded by walls only).
-- **Full-path reservations**: a robot locks its entire remaining route
-  (TTL 30 s, renewed). Long routes over-block the graph; the standard
-  upgrade is a 2-3 node horizon window.
-- **Collision avoidance is reactive**: the orchestrator stops robots that
-  come within 1 m of each other (one of them idles 10 s to break symmetry).
-  Reservations prevent shared nodes/edges, not geometric crossing of
-  perpendicular edges beyond node locks.
+  Program timing is exact (no acceleration), so schedule drift is only
+  link latency + pauses - re-anchored from per-part events.
+- **Space-time planning is priority-based** (first come, first served):
+  a robot planning later waits or detours. No fairness guarantee under
+  extreme congestion; horizon (45 s) caps waits, past it the request
+  fails and is retried by the caller.
+- **Collision avoidance is planned, with a reactive safety net**: the
+  interval table guarantees conflict-free programs (>= one hop of
+  separation at junctions by construction); the proximity watch (0.5 m)
+  pauses both robots if physics drift ever beats the schedule.
 - **VDA5050 subset**: see docs/vda5050.md - no factsheet, zones, order
   stitching, visualization, real localization.
 - **GUI** needs the browser tab focused for WASD keys; canvas is 2D and

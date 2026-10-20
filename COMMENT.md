@@ -7,19 +7,26 @@ the smallest honest subset that still looks like VDA5050 on the wire.
 
 Approach choices worth mentioning:
 
+- Routing is space-time A* over (node, heading, time) with interval
+  reservations per node/edge: paths are planned once, forged to the robot
+  as a static program of primitives (go forward 1 / turn +-90 / wait S),
+  waits are scheduled parts (robots pass each other through the same node
+  at different times), the executed tail is released, and per-part
+  completion events re-anchor the schedule to reality. Replaced an
+  earlier sliding-window claim design that raced at junctions.
 - Skipped Gazebo deliberately: every readiness criterion is about routing
-  and fleet behavior, so a kinematic ROS 2 node + VDA5050 MQTT spends the
-  effort where the assignment scores it.
+  and fleet behavior, so a kinematic ROS 2 node + VDA5050 MQTT spends
+  the effort where the assignment scores it.
 - Each robot is a real ROS 2 Jazzy pod (rclpy, std_msgs/geometry_msgs, DDS
   scoped to the pod), bridged to mosquitto through a per-robot gateway
   node - the same split a real AGV fleet would have.
 - The orchestrator is plain Python over MQTT (the spec allows it) and talks
   to the host podman socket to spawn/kill robot pods at runtime.
 
-What I would add next: sliding-window reservations instead of full-path
-locks, proper VDA5050 order stitching (base + horizon), and replayable
-integration tests against a scripted broker. The "dark workshop" scenario
-made fleet debugging surprisingly fun.
+What I would add next: proper VDA5050 order stitching (base + horizon),
+fairness-aware planning priorities, and replayable integration tests
+against a scripted broker. The "dark workshop" scenario made fleet
+debugging surprisingly fun.
 
 Skipped / not checked: no Gazebo visualization, no battery model, no
 multi-host networking, GUI not tested on browsers other than Firefox/Chromium.

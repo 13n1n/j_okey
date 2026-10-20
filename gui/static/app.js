@@ -3,7 +3,7 @@
 
 const COLORS = { parking: "#7bd88f", target: "#ffb454", path: "#5c6370",
                  shelf: "#c678dd", recorder: "#ff6b81" };
-const ROBOT_R = 0.35;
+const ROBOT_R = 0.18;
 
 const state = {
   world: null, fleet: [], robots: {}, connections: {}, system: null,
@@ -208,14 +208,14 @@ function draw() {
     }
     ctx.fillStyle = "#f5f6f8"; // sclera
     ctx.beginPath();
-    ctx.arc(X(r.x + 0.10 * cosT), Y(r.y + 0.10 * sinT), 0.16 * s, 0, 2 * Math.PI);
+    ctx.arc(X(r.x + 0.05 * cosT), Y(r.y + 0.05 * sinT), 0.08 * s, 0, 2 * Math.PI);
     ctx.fill();
     ctx.fillStyle = "#0b0d10"; // pupil
     ctx.beginPath();
-    ctx.arc(X(r.x + 0.19 * cosT), Y(r.y + 0.19 * sinT), 0.07 * s, 0, 2 * Math.PI);
+    ctx.arc(X(r.x + 0.10 * cosT), Y(r.y + 0.10 * sinT), 0.04 * s, 0, 2 * Math.PI);
     ctx.fill();
     ctx.fillStyle = sel ? "#e5c07b" : "#abb2bf";
-    ctx.fillText(name, X(r.x), Y(r.y) - 0.75 * s);
+    ctx.fillText(name, X(r.x), Y(r.y) - 0.45 * s);
     ctx.globalAlpha = 1;
   }
 }

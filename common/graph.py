@@ -137,7 +137,7 @@ class WarehouseGraph:
 
     def edge_tolerance(self) -> float:
         """Max distance from edge center to still count as on-path."""
-        return 0.5
+        return 0.25
 
     def inside_bounds(self, x: float, y: float) -> bool:
         b = self.bounds

@@ -55,18 +55,17 @@ def test_cut_vertices(normal, hardcore):
 
 
 def test_nearest_node_and_edge_point(normal):
-    assert normal.nearest_node(1.4, 9.2) == "n00"
-    a, b, px, py = normal.nearest_edge_point(3.0, 3.0)
-    assert (a, b) in {(f"n{i}{j}", f"n{i+1}{j}") for i in range(4) for j in range(5)} | \
-           {(f"n{i}{j}", f"n{i}{j+1}") for i in range(5) for j in range(4)}
-    assert math.isclose(px, 3.0) and math.isclose(py, 3.0, abs_tol=0.5)
+    assert normal.nearest_node(0.6, 4.4) == "n00"
+    a, b, px, py = normal.nearest_edge_point(1.4, 2.7)
+    # unit grid: edges lie on half-integer lines, projections land on them
+    assert math.isclose(px % 1.0, 0.5, abs_tol=1e-9) or \
+        math.isclose(py % 1.0, 0.5, abs_tol=1e-9)
 
 
 def test_nearest_edge_projection_on_diagonal(normal):
     _, _, px, py = normal.nearest_edge_point(2.4, 1.4)
-    # must snap onto either horizontal y=1 or vertical x=1/3/5... within tolerance
-    on_axis = math.isclose(py, 1.0) or math.isclose(px % 2.0, 1.0, abs_tol=0.3)
-    assert on_axis
+    # must snap onto the x=2.5 column or the y=1.5 row within tolerance
+    assert math.isclose(px, 2.5, abs_tol=0.3) or math.isclose(py, 1.5, abs_tol=0.3)
 
 
 def test_bounds(normal):

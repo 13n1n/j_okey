@@ -9,9 +9,10 @@ Parameters: `robot_name`, `map_file`, `init_x`, `init_y`.
 | Direction | Topic | Type | Content |
 |---|---|---|---|
 | pub | `/<name>/pose` | `geometry_msgs/PoseStamped` | 10 Hz, frame `map` |
-| pub | `/<name>/status` | `std_msgs/String` | 5 Hz JSON status |
-| sub | `/<name>/cmd_order` | `std_msgs/String` | JSON `{"orderId", "orderUpdateId", "points":[{nodeId,x,y}]}` |
-| sub | `/<name>/cmd_action` | `std_msgs/String` | JSON `{"action": stop\|resume\|manualDrive\|injectFault\|clearFault, "direction", "durationMs"}` |
+| pub | `/<name>/status` | `std_msgs/String` | 10 Hz JSON status |
+| pub | `/<name>/events` | `std_msgs/String` | one JSON message per completed program part + orderDone/wallStop |
+| sub | `/<name>/cmd_order` | `std_msgs/String` | JSON `{"orderId", "orderUpdateId", "points":[{nodeId,x,y}], "program":[{op:go/turn/wait,...}]}` |
+| sub | `/<name>/cmd_action` | `std_msgs/String` | JSON `{"action": stop\|pauseOrder\|resumeOrder\|resume\|manualDrive\|injectFault\|clearFault, "direction", "durationMs"}` |
 | sub | `/<name>/cmd_vel` | `geometry_msgs/Twist` | direct manual drive, auto-expires after 1 s |
 
 Robot names come from VDA5050 serials and may contain `-`, which is illegal
@@ -20,7 +21,8 @@ in ROS topic names - names are sanitized (`sleepy-teapot-42` ->
 
 ### vda_bridge (`vda_bridge/bridge_node.py`, second container in each pod)
 
-- ROS side: publishes `cmd_order`/`cmd_action`, subscribes `status`.
+- ROS side: publishes `cmd_order`/`cmd_action`, subscribes `status` and
+  `events` (relayed to MQTT immediately, QoS 1).
 - MQTT side: VDA5050 order/instantActions -> ROS commands; ROS status ->
   `state` message (10 Hz); connect publishes ONLINE, Last Will publishes
   OFFLINE (retained, QoS 1).

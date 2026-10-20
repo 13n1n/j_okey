@@ -44,6 +44,7 @@ class BridgeNode(Node):
         self.pub_order = self.create_publisher(String, f"{self.topic_ns}/cmd_order", qos)
         self.pub_action = self.create_publisher(String, f"{self.topic_ns}/cmd_action", qos)
         self.create_subscription(String, f"{self.topic_ns}/status", self.on_status, qos)
+        self.create_subscription(String, f"{self.topic_ns}/events", self.on_event, qos)
 
         self.mq = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=f"bridge-{self.name}")
         conn = msgs.make_connection(self.name, self._hdr(), "OFFLINE")
@@ -68,7 +69,7 @@ class BridgeNode(Node):
         client.publish(self.topics["connection"],
                        msgs.encode(msgs.make_connection(self.name, self._hdr(), "ONLINE")),
                        qos=1, retain=True)
-        client.subscribe(self.topics["order"], qos=0)
+        client.subscribe(self.topics["order"], qos=1)
         client.subscribe(self.topics["instantActions"], qos=0)
         self.get_logger().info("mqtt connected")
 
@@ -83,11 +84,14 @@ class BridgeNode(Node):
                 for n in data.get("nodes", [])
             ]
             if points:
-                self.ros_tx.put(("order", json.dumps({
+                out = {
                     "orderId": data["orderId"],
                     "orderUpdateId": data.get("orderUpdateId", 0),
                     "points": points,
-                })))
+                }
+                if data.get("program"):
+                    out["program"] = data["program"]
+                self.ros_tx.put(("order", json.dumps(out)))
         elif m.topic == self.topics["instantActions"]:
             for action in data.get("actions", []):
                 params = {p["key"]: p["value"] for p in action.get("actionParameters", [])}
@@ -112,6 +116,12 @@ class BridgeNode(Node):
     def on_status(self, msg: String) -> None:
         self.last_state = json.loads(msg.data)
 
+    def on_event(self, msg: String) -> None:
+        """Per-part execution report: relay to MQTT immediately."""
+        ev = json.loads(msg.data)
+        ev["serialNumber"] = self.name
+        self.mq.publish(self.topics["events"], json.dumps(ev), qos=1)
+
     def push_state(self) -> None:
         if not self.last_state:
             return
@@ -122,12 +132,14 @@ class BridgeNode(Node):
             order_update_id=s.get("orderUpdateId", 0),
             last_node_id=s.get("lastNodeId", ""),
             x=s["x"], y=s["y"], theta=s["theta"],
-            driving=s.get("state") in ("moving", "returning"),
-            paused=False,
+            driving=s.get("state") in ("moving", "returning") and not s.get("paused"),
+            paused=bool(s.get("paused")),
             operating_mode=s.get("operatingMode", "AUTOMATIC"),
             errors=s.get("errors", []),
             distance_since_last_node=s.get("distanceSinceLastNode", 0.0),
             vx=s.get("vx", 0.0), wz=s.get("wz", 0.0),
+            part_index=s.get("partIndex", 0),
+            program_parts=s.get("programParts", 0),
         )
         self.mq.publish(self.topics["state"], msgs.encode(state_msg), qos=0)
 

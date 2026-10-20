@@ -29,20 +29,27 @@ python3 -m pytest
   `normal`, `hardcore` (stress test) and `archive` (tape storage scenario:
   10 shelves, 3 recorders; switch via the GUI dropdown, it wipes the fleet
   and files and spawns a fresh robot).
-- **Robot simulator** (`robot_sim/`): ROS 2 node with differential-drive-ish
-  kinematics: rotates at 90 deg/s, drives 1.2 m/s, follows order polylines,
-  reports pose/status, accepts orders, instant actions and `cmd_vel`.
-  Minimal physics: wall or robot contact = stop + error report.
-- **VDA5050 bridge** (`vda_bridge/`): ROS 2 node pairing each robot with the
-  MQTT broker (`uagv/v2.0/...` topics, JSON payloads, Last Will for
-  offline detection).
-- **Orchestrator** (`orchestrator/`): master control. Dark-workshop mode on
-  the archive map, BFS routing with sliding claim windows (2-leg, renewed
-  as robots advance, released behind) so robots work in parallel, yield at
-  contested nodes and reroute via junction branches instead of blocking on
-  full-route locks; blocks the graph around stuck robots, collision watch,
-  order rate limiting, robot lifecycle, idle->park after 5 s, and a **tape
-  archive engine** (see docs/storage.md): console file ops become robot
+- **Robot simulator** (`robot_sim/`): ROS 2 node executing *static
+  programs* of primitive parts - `go forward/backward N units` (1 unit =
+  one cell-to-cell hop, 1.5 units/s so a hop takes 0.67 s), `turn
+  +-90/180 deg` (140 deg/s), `wait S seconds` - and reporting an event
+  right after every completed part. Minimal physics: wall contact =
+  stop + error report; `pauseOrder`/`resumeOrder` freeze mid-program.
+- **VDA5050 bridge** (`vda_bridge/`): ROS 2 node pairing each robot with
+  the MQTT broker (`uagv/v2.0/...` topics, JSON payloads, Last Will for
+  offline detection, per-part events relayed immediately).
+- **Orchestrator** (`orchestrator/`): master control. Dark-workshop mode
+  on the archive map. Routing is **space-time A***: every route is
+  planned once against a table of (node/edge, time-interval) reservations
+  and forged to the robot as one static program - paths never intersect
+  in space-time, robots **wait on nodes as scheduled parts** to let
+  others pass, and the executed tail of a route is released instead of
+  being carried ("dynamic" paths: a node is free again once its owner
+  left). Per-part completion events re-anchor schedules to actual
+  execution and trigger replans on drift; stuck robots block the graph,
+  proximity watch pauses both robots as a safety net, order rate
+  limiting, robot lifecycle, idle->park after 5 s, and a **tape archive
+  engine** (see docs/storage.md): console file ops become robot
   fetch/return missions.
 - **GUI** (`gui/`): FastAPI + WebSockets + Canvas at 40 Hz. Tabs: **map**
   (coordinate axes; robots are eyeballs whose pupil points along heading;
@@ -64,7 +71,7 @@ python3 -m pytest
 | `orchestrator/` | dispatcher, planner, fleet state |
 | `gui/` | FastAPI/WebSocket server + canvas front-end |
 | `deploy/` | Containerfiles, mosquitto config, run/spawn scripts |
-| `tests/` | pytest suite (44 tests) |
+| `tests/` | pytest suite (90 tests) |
 | `docs/` | per-part documentation |
 
 ## Docs

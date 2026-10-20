@@ -2,13 +2,19 @@
 """Robot simulator ROS 2 node (Jazzy, rclpy, no colcon needed).
 
 Subscribes:
-    ~/cmd_order  (std_msgs/String, JSON {'orderId','orderUpdateId','points':[{'nodeId','x','y'}]})
-    ~/cmd_action (std_msgs/String, JSON {'action': stop|resume|manualDrive|injectFault|clearFault,
-                                         'direction': forward|backward|left|right, 'durationMs': int})
+    ~/cmd_order  (std_msgs/String, JSON {'orderId','orderUpdateId','program':
+                  [{'op':'go','dir':'forward','units':1,'node':id} |
+                   {'op':'turn','deg':+-90|180} | {'op':'wait','seconds':s}]})
+    ~/cmd_action (std_msgs/String, JSON {'action': stop|resume|pauseOrder|resumeOrder|
+                                          manualDrive|injectFault|clearFault,
+                                         'direction': forward|backward|left|right,
+                                         'durationMs': int})
     ~/cmd_vel    (geometry_msgs/Twist, direct manual drive, auto-expires after 1 s)
 Publishes:
     ~/pose    (geometry_msgs/PoseStamped) at 10 Hz
-    ~/status  (std_msgs/String, full JSON status) at 5 Hz
+    ~/status  (std_msgs/String, full JSON status) at 10 Hz
+    ~/events  (std_msgs/String, one JSON message per completed program part,
+               plus orderDone/wallStop/returnedToPath) - immediately
 """
 from __future__ import annotations
 
@@ -50,6 +56,7 @@ class RobotNode(Node):
         qos = QoSProfile(depth=10, reliability=ReliabilityPolicy.RELIABLE)
         self.pub_pose = self.create_publisher(PoseStamped, f"{topic_ns}/pose", qos)
         self.pub_status = self.create_publisher(String, f"{topic_ns}/status", qos)
+        self.pub_events = self.create_publisher(String, f"{topic_ns}/events", qos)
         self.create_subscription(String, f"{topic_ns}/cmd_order", self.on_order, qos)
         self.create_subscription(String, f"{topic_ns}/cmd_action", self.on_action, qos)
         self.create_subscription(Twist, f"{topic_ns}/cmd_vel", self.on_cmd_vel, qos)
@@ -63,14 +70,19 @@ class RobotNode(Node):
 
     def on_order(self, msg: String) -> None:
         data = json.loads(msg.data)
-        self.logic.set_order(data["orderId"], data.get("orderUpdateId", 0), data["points"])
-        self.get_logger().info(f"order {data['orderId']}: {len(data['points'])} points")
+        program = data.get("program") or []
+        self.logic.set_order(data["orderId"], data.get("orderUpdateId", 0), program)
+        self.get_logger().info(f"order {data['orderId']}: {len(program)} parts")
 
     def on_action(self, msg: String) -> None:
         data = json.loads(msg.data)
         action = data.get("action")
         if action == "stop":
             self.logic.stop()
+        elif action == "pauseOrder":
+            self.logic.pause_order()
+        elif action == "resumeOrder":
+            self.logic.resume_order()
         elif action == "resume":
             self.logic.resume()
         elif action == "manualDrive":
@@ -94,7 +106,8 @@ class RobotNode(Node):
 
     def step(self) -> None:
         for event in self.logic.tick(TICK):
-            self.get_logger().info(event)
+            self.pub_events.publish(String(data=json.dumps(event)))
+            self.get_logger().info(event["type"])
 
     def publish_pose(self) -> None:
         p = PoseStamped()

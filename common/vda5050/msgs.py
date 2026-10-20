@@ -25,6 +25,7 @@ def topics_for(serial: str) -> dict[str, str]:
         "state": f"{base}/state",
         "connection": f"{base}/connection",
         "instantActions": f"{base}/instantActions",
+        "events": f"{base}/events",  # deviation: per-part execution reports
     }
 
 
@@ -43,8 +44,11 @@ def _header(serial: str, header_id: int) -> dict:
 
 
 def make_order(serial: str, header_id: int, order_id: str, update_id: int,
-               path: list[dict]) -> dict:
-    """path: [{'nodeId','x','y'}, ...] ordered driving route."""
+               path: list[dict], program: list[dict] | None = None) -> dict:
+    """path: [{'nodeId','x','y'}, ...] ordered driving route (for the GUI).
+    program (deviation): primitive parts the robot executes statically -
+    [{'op':'go','dir':'forward','units':1,'node':id},
+     {'op':'turn','deg':+-90|180}, {'op':'wait','seconds':s}]."""
     nodes = []
     for seq, p in enumerate(path):
         nodes.append({
@@ -67,13 +71,16 @@ def make_order(serial: str, header_id: int, order_id: str, update_id: int,
         })
     msg = _header(serial, header_id)
     msg.update({"orderId": order_id, "orderUpdateId": update_id, "nodes": nodes, "edges": edges})
+    if program is not None:
+        msg["program"] = program
     return msg
 
 
 def make_state(serial: str, header_id: int, *, order_id: str, order_update_id: int,
                last_node_id: str, x: float, y: float, theta: float,
                driving: bool, paused: bool, operating_mode: str, errors: list[dict],
-               distance_since_last_node: float, vx: float = 0.0, wz: float = 0.0) -> dict:
+               distance_since_last_node: float, vx: float = 0.0, wz: float = 0.0,
+               part_index: int = 0, program_parts: int = 0) -> dict:
     msg = _header(serial, header_id)
     msg.update({
         "orderId": order_id,
@@ -84,6 +91,8 @@ def make_state(serial: str, header_id: int, *, order_id: str, order_update_id: i
         "edgeStates": [],
         "driving": driving,
         "paused": paused,
+        "partIndex": part_index,            # deviation: program progress
+        "programParts": program_parts,      # deviation: program length
         "mobileRobotPosition": {"x": x, "y": y, "theta": theta, "mapId": "warehouse", "localized": True},
         "velocity": {"v": vx, "w": wz},
         "distanceSinceLastNode": distance_since_last_node,

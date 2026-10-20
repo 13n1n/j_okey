@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
 """Order orchestrator / dispatcher (plain Python3 + MQTT, VDA5050 master control).
 
-- dark workshop: keeps every healthy robot moving to random far targets
-- node/edge reservations so robots never share a route
-- blocks the graph around stuck or offline robots
-- collision watch: pairwise proximity -> stop both + cancel orders
+- one static program per robot (go forward 1 / turn +-90 / wait S parts),
+  planned by a space-time A* against interval reservations: paths never
+  intersect in space-time, scheduled waits let robots pass each other,
+  and the executed tail of a route is released (never carried)
+- per-part completion events re-anchor schedules to actual execution and
+  trigger replans on drift; robots blindly execute their program
+- blocks the graph around stuck or offline robots, collision watch
+  (proximity -> pause both, staged resume)
 - tape archive: console ops -> fetch/return/deliver missions (see storage.py)
 - idle > 5 s with no work -> order to a free parking cell
 - control topic j_okey/control: addRobot / removeRobot / injectFault /
@@ -33,9 +37,10 @@ from common.procstats import ProcStatsSampler
 from common.vda5050 import msgs
 from orchestrator.director import Director
 from orchestrator.fleet import Fleet
-from orchestrator.planner import (DROP_AFTER, REPLAN_AFTER, Reservations,
-                                  TokenBucket, claim_window, corridor_contested,
-                                  far_targets, release_behind, reroute)
+from orchestrator.planner import (DROP_AFTER, TimeTable, bridge_stand,
+                                  commit_plan, far_targets,
+                                  heading_from_theta, part_dur,
+                                  plan_program, standing, TokenBucket)
 from orchestrator.storage import Storage
 
 MAP_FILE = os.environ.get("MAP_FILE", "/app/map/normal.json")
@@ -51,8 +56,12 @@ FLEET_TOPIC = "j_okey/fleet"
 SYSTEM_TOPIC = "j_okey/system"
 CONSOLE_IN = "j_okey/console/in"
 CONSOLE_OUT = "j_okey/console/out"
+LOG_TOPIC = "j_okey/log"
 LOOP_HZ = 5.0
-COLLISION_DIST = 1.0
+LINK_DELAY = 0.35       # assumed order->robot latency (schedule anchor margin)
+COLLISION_DIST = 0.5    # < one edge hop: adjacent-node robots are not "in contact"
+COLLISION_CLEAR = 0.75
+STALL_GRACE = 1.5       # idle-but-program-incomplete seconds before dropping
 IDLE_PARK_AFTER = 5.0
 
 
@@ -65,7 +74,7 @@ class Orchestrator:
         self.storage = Storage(self.graph)
         self.director = Director(self.storage, self.graph, self._console)
         self.fleet = Fleet()
-        self.res = Reservations()
+        self.table = TimeTable()
         self.orders = TokenBucket(6.0)
         self.header = 0
         self.order_seq = 0
@@ -91,11 +100,12 @@ class Orchestrator:
     # --- MQTT --------------------------------------------------------------
     def on_connect(self, client, userdata, flags, reason_code, *args):
         client.subscribe(msgs.topics_for("+")["state"], qos=0)
+        client.subscribe(msgs.topics_for("+")["events"], qos=1)
         client.subscribe(f"{msgs.INTERFACE}/{msgs.TOPIC_VERSION}/{msgs.MANUFACTURER}/+/connection", qos=1)
         client.subscribe(CONTROL_TOPIC, qos=1)
         client.subscribe(CONSOLE_IN, qos=1)
         self.publish_world()
-        client.publish("j_okey/log", "orchestrator online", qos=0)
+        client.publish(LOG_TOPIC, "orchestrator online", qos=0)
 
     def publish_world(self) -> None:
         self.mq.publish(WORLD_TOPIC, json.dumps({
@@ -122,8 +132,8 @@ class Orchestrator:
             with self.lock:
                 self.director.submit(str(data.get("term", "")), str(data.get("cmd", "")))
             return
-        serial = data.get("serialNumber", "")
-        if not serial or msgs.validate(data):
+        serial = str(data.get("serialNumber", ""))
+        if not serial:
             return
         now = time.time()
         # ghost gate: dying pods keep publishing for a few seconds after
@@ -131,6 +141,12 @@ class Orchestrator:
         with self.lock:
             if serial not in self.pod_names and serial not in self.fleet.robots:
                 return
+        if m.topic.endswith("/events"):
+            with self.lock:
+                self.on_robot_event(serial, data, now)
+            return
+        if msgs.validate(data):
+            return
         if m.topic.endswith("/connection"):
             with self.lock:
                 entry = self.fleet.entry(serial)
@@ -175,7 +191,7 @@ class Orchestrator:
             self.storage = Storage(self.graph)
             self.director = Director(self.storage, self.graph, self._console)
             self.fleet = Fleet()
-            self.res = Reservations()
+            self.table = TimeTable()
             self.pod_names = set()
             self.events_paused = bool(self.storage.storage_mode)
             self.next_event_at = time.time() + 3.0
@@ -233,7 +249,7 @@ class Orchestrator:
         with self.lock:
             self.pod_names.discard(name)
             self.fleet.forget(name)
-            self.res.release_owner(name)
+            self.table.drop_owner(name)
         try:
             subprocess.run(["podman", "--url", PODMAN_URL, "pod", "rm", "-f", name],
                            check=True, timeout=60,
@@ -250,11 +266,10 @@ class Orchestrator:
             try:
                 with self.lock:
                     self.fleet.sweep(now)
-                    self.res.sweep(now)
+                    self.table.expire(now)
                     self.check_stuck()
                     self.check_collisions()
-                    self.standing_claims(now)
-                    self.tick_routes(now)
+                    self.tick_programs(now)
                     self.director.tick(self.fleet, self.start_route, now)
                     self.dark_workshop()
                     self.park_idle(now)
@@ -265,106 +280,195 @@ class Orchestrator:
             except Exception as exc:  # one bad robot must not kill dispatching
                 print(f"control_loop error: {exc!r}", flush=True)
 
-    # --- unified route follower (claims, junction passing) ------------------
-    def standing_claims(self, now: float) -> None:
-        """A robot occupies its node: renewed short claim so nobody routes
-        through a standing (driving or waiting) robot."""
-        for r in self.fleet.robots.values():
-            node = r.state.get("lastNodeId", "")
-            if r.online and node in self.graph.nodes:
-                self.res.acquire(("node", node), r.serial, now, ttl=5.0)
+    # --- static program lifecycle -------------------------------------------
+    def robot_node(self, r) -> str:
+        node = r.state.get("lastNodeId", "")
+        if node not in self.graph.nodes:
+            pos = r.state.get("mobileRobotPosition", {})
+            node = self.graph.nearest_node(pos.get("x", 0.0), pos.get("y", 0.0))
+        return node
+
+    def robot_heading(self, r) -> int:
+        return heading_from_theta(r.state.get("mobileRobotPosition", {}).get("theta", 0.0))
 
     def start_route(self, serial: str, target: str, purpose: str,
                     meta: dict | None = None) -> bool:
-        """Plan serial->target and hand the robot to the route follower."""
+        """Space-time plan serial->target and forge ONE static program."""
         r = self.fleet.robots.get(serial)
         if r is None or target not in self.graph.nodes:
             return False
-        start = r.state.get("lastNodeId", "")
-        if start not in self.graph.nodes:
+        node = self.robot_node(r)
+        if node not in self.graph.nodes:
             return False
-        route = self.graph.bfs_path(start, target)
-        if not route:
+        now = time.time()
+        t0 = now + LINK_DELAY
+        plan = plan_program(self.graph, node, target, self.robot_heading(r),
+                            self.table, serial, t0)
+        if plan is None:
             return False
-        r.route = route
+        self._install_plan(r, node, plan, now, purpose, meta)
+        return True
+
+    def _install_plan(self, r, node: str, plan: dict, now: float,
+                      purpose: str, meta: dict | None) -> None:
+        serial = r.serial
+        t0 = now + LINK_DELAY
+        self.table.drop_owner(serial)
+        bridge_stand(self.table, node, serial, now, t0)  # robot stands here now
+        commit_plan(self.table, serial, plan["nodes"], plan["program"], t0, from_part=0)
+        self.order_seq += 1
+        order_id = f"rt-{self.order_seq}"
+        payload = msgs.make_order(
+            serial, self._hdr(), order_id, 0,
+            [{"nodeId": n, "x": self.graph.nodes[n]["x"], "y": self.graph.nodes[n]["y"]}
+             for n in plan["nodes"]],
+            program=plan["program"])
+        self.mq.publish(msgs.topics_for(serial)["order"], msgs.encode(payload), qos=1)
+        r.route = plan["nodes"]
         r.route_purpose = purpose
         r.route_meta = meta or {}
+        r.program = plan["program"]
+        r.plan_t0 = t0
+        r.part_index = 0
+        r.last_order_id = order_id
         r.wait_since = None
+        r.paused_since = None
         r.parked = False
-        return True
 
     def drop_route(self, r, notify_director: bool = True) -> None:
         if r.route_purpose == "mission" and notify_director:
             self.director.on_route_lost(r)
+        if r.online and not r.stuck() and \
+                r.state.get("operatingMode") != "MANUAL":
+            self.send_action(r.serial, "stop")  # cancel a possibly-live program
         r.route = None
         r.route_purpose = ""
         r.route_meta = {}
+        r.program = []
+        r.part_index = 0
         r.wait_since = None
-        self.res.release_owner(r.serial)
-        self.standing_claims(time.time())
+        r.paused_since = None
+        self.table.drop_owner(r.serial)
 
-    def tick_routes(self, now: float) -> None:
+    def on_robot_event(self, serial: str, ev: dict, now: float) -> None:
+        """Per-part reports: re-anchor the schedule to actual execution,
+        release the executed tail, replan if drift broke someone's plan."""
+        r = self.fleet.robots.get(serial)
+        if r is None or r.route is None:
+            return
+        etype = ev.get("type", "")
+        if etype == "wallStop":
+            self.drop_route(r)
+            self.mq.publish(LOG_TOPIC, f"{serial}: wall stop, route dropped", qos=0)
+            return
+        if etype not in ("partDone", "orderDone"):
+            return
+        if ev.get("orderId") and ev["orderId"] != r.last_order_id:
+            return  # stale event from a replaced program
+        k = int(ev.get("partIndex", r.part_index))
+        if k + 1 <= r.part_index:
+            return  # duplicate delivery (QoS 1 is at-least-once)
+        if etype == "partDone" and k >= len(r.program):
+            return
+        r.part_index = (k + 1) if etype == "partDone" else len(r.program)
+        if r.part_index < len(r.program):
+            # robot starts part k+1 right now: shift the schedule anchor
+            planned_end = r.plan_t0 + _rel_end(r.program, r.part_index - 1)
+            r.plan_t0 += now - planned_end
+            self.table.drop_owner_from(serial, now)
+            commit_plan(self.table, serial, r.route, r.program,
+                        r.plan_t0, from_part=r.part_index)
+            if self.table.overlaps_others(serial):
+                self._recover(r, now)  # drift conflict: replan or pause
+        else:
+            self._arrive(r)
+
+    def _arrive(self, r) -> None:
+        """Program finished: release the whole route, fire callbacks."""
+        purpose, meta = r.route_purpose, r.route_meta
+        self.drop_route(r, notify_director=False)
+        if purpose == "park":
+            r.parked = True
+        elif purpose == "mission":
+            self.director.on_arrive(r, meta)
+
+    def _recover(self, r, now: float) -> None:
+        """Schedule conflict (drift/pause): replan remaining route from here,
+        else pause the robot on its node and retry from the loop."""
+        node = self.robot_node(r)
+        if self._replan(r, node, now):
+            return
+        self.send_action(r.serial, "pauseOrder")
+        r.paused_since = now
+        self.mq.publish(LOG_TOPIC, f"{r.serial}: paused (schedule conflict)", qos=0)
+
+    def _replan(self, r, node: str, now: float) -> bool:
+        if r.route is None or node not in self.graph.nodes:
+            return False
+        plan = plan_program(self.graph, node, r.route[-1], self.robot_heading(r),
+                            self.table, r.serial, now + LINK_DELAY)
+        if plan is None:
+            return False
+        if not plan["program"]:  # already at goal
+            self._arrive(r)
+            return True
+        self._install_plan(r, node, plan, now, r.route_purpose, r.route_meta)
+        return True
+
+    def send_action(self, serial: str, action: str) -> None:
+        self.mq.publish(msgs.topics_for(serial)["instantActions"],
+                        msgs.encode(msgs.make_instant_actions(
+                            serial, self._hdr(), [{"actionType": action}])), qos=0)
+
+    def tick_programs(self, now: float) -> None:
+        """Program supervisor: standing claims, lost programs, pause recovery."""
         for r in list(self.fleet.robots.values()):
+            node = r.state.get("lastNodeId", "")
             manual = r.state.get("operatingMode") == "MANUAL"
-            if (not r.online or r.stuck() or manual) and r.route:
+            if r.route is not None and (not r.online or r.stuck() or manual):
                 self.drop_route(r)
+                continue
+            if r.route is None:
+                if r.online and node in self.graph.nodes:
+                    standing(self.table, node, r.serial, now)
                 continue
             if r.in_contact:
-                continue  # collision cooldown: don't re-drive into each other
-            route = r.route
-            if not route:
+                # collision cooldown: paused by check_collisions; keep the
+                # node it stands on claimed while its schedule goes stale
+                if r.online:
+                    n = self.robot_node(r)
+                    if n in self.graph.nodes:
+                        standing(self.table, n, r.serial, now)
                 continue
-            node = r.state.get("lastNodeId", "")
-            if node not in route:
-                self.drop_route(r)
-                continue
-            pos = route.index(node)
-            if pos == len(route) - 1:  # arrived
-                release_behind(self.res, route, pos, r.serial)
-                purpose, meta = r.route_purpose, r.route_meta
-                r.route = None
-                r.route_purpose = ""
-                r.route_meta = {}
-                r.wait_since = None
-                if purpose == "park":
-                    r.parked = True
-                elif purpose == "mission":
-                    self.director.on_arrive(r, meta)
-                continue
-            release_behind(self.res, route, pos, r.serial)
-            if r.busy():
-                continue  # still executing the current window order
-            if corridor_contested(self.res, self.graph, route, pos, r.serial, now):
-                alt = reroute(self.res, self.graph, route, pos, r.serial, now)
-                if alt and len(alt) > 1:
-                    r.route = alt
-                    route = alt
-                    pos = 0
-                    r.wait_since = None
-            if self.claim_and_go(r, route, pos, now):
-                r.wait_since = None
-                continue
-            if r.wait_since is None:
-                r.wait_since = now
-            elif now - r.wait_since > REPLAN_AFTER:
-                alt = reroute(self.res, self.graph, route, pos, r.serial, now)
-                if alt and alt != route:
-                    r.route = alt
-                    r.wait_since = None
-                elif now - r.wait_since > DROP_AFTER:
+            # events are qos 1, but re-sync from the 10 Hz state as fallback
+            sp = int(r.state.get("partIndex", 0))
+            if sp > r.part_index and r.program:
+                self.on_robot_event(r.serial, {"type": "partDone",
+                                               "orderId": r.last_order_id,
+                                               "partIndex": sp - 1}, now)
+                if r.route is None:
+                    continue
+            if r.paused_since is not None:
+                # paused by us after a schedule conflict: keep its node claimed
+                if r.online:
+                    n = self.robot_node(r)
+                    if n in self.graph.nodes:
+                        standing(self.table, n, r.serial, now)
+                if self._replan(r, self.robot_node(r), now):
+                    r.paused_since = None
+                elif now - r.paused_since > DROP_AFTER:
                     self.drop_route(r)
-
-    def claim_and_go(self, r, route: list[str], pos: int, now: float) -> bool:
-        legs = claim_window(self.res, route, pos, r.serial, now)
-        if legs <= 0:
-            return False
-        self.order_seq += 1
-        payload = msgs.make_order(
-            r.serial, self._hdr(), f"rt-{self.order_seq}", 0,
-            [{"nodeId": n, "x": self.graph.nodes[n]["x"], "y": self.graph.nodes[n]["y"]}
-             for n in route[pos:pos + legs + 1]])
-        self.mq.publish(msgs.topics_for(r.serial)["order"], msgs.encode(payload), qos=0)
-        return True
+                continue
+            if not r.busy():
+                if r.part_index >= len(r.program):
+                    self._arrive(r)  # orderDone event was lost
+                elif r.wait_since is None:
+                    r.wait_since = now
+                elif now - r.wait_since > STALL_GRACE:
+                    # idle mid-program: the robot lost its order (stop/wall)
+                    self.drop_route(r)
+            else:
+                r.wait_since = None
 
     def park_idle(self, now: float) -> None:
         for r in self.fleet.robots.values():
@@ -414,21 +518,17 @@ class Orchestrator:
         }), qos=0)
 
     def check_stuck(self) -> None:
-        now = time.time()
         for r in self.fleet.robots.values():
-            node = r.state.get("lastNodeId", "")
-            if r.stuck() or not r.online:
-                if r.route:
-                    self.drop_route(r, notify_director=r.stuck())
+            if r.route and (r.stuck() or not r.online):
+                notify = r.stuck()
+                self.drop_route(r, notify_director=notify)
                 if r.order_id:
                     r.order_id = ""
                     r.goal = ""
-                if r.stuck() and node:
-                    # standing claims lapse with the robot's own 5 s renewal;
-                    # stuck robots keep renewing while their state flows
-                    pass
 
     def check_collisions(self) -> None:
+        """Safety net (plans are conflict-free; this catches physics drift):
+        proximity -> pause both, staged resume, back-off asymmetry."""
         now = time.time()
         entries = [r for r in self.fleet.robots.values() if r.online and r.state]
         for i, a in enumerate(entries):
@@ -442,19 +542,15 @@ class Orchestrator:
                     if not (a.in_contact and b.in_contact):
                         for r in (a, b):
                             r.in_contact = True
-                            r.order_id = ""
-                            r.goal = ""
-                            self.send_stop(r.serial)
+                            self.send_action(r.serial, "pauseOrder")
                         loser = min(a, b, key=lambda r: r.serial)
-                        loser.collided_until = now + 10.0  # one backs off assignment-wise
-                elif d >= COLLISION_DIST * 1.5:
-                    a.in_contact = False
-                    b.in_contact = False
-
-    def send_stop(self, serial: str) -> None:
-        self.mq.publish(msgs.topics_for(serial)["instantActions"],
-                        msgs.encode(msgs.make_instant_actions(
-                            serial, self._hdr(), [{"actionType": "stop"}])), qos=0)
+                        loser.collided_until = now + 2.0  # one resumes later
+                elif d >= COLLISION_CLEAR and (a.in_contact or b.in_contact):
+                    for r in (a, b):
+                        if r.in_contact and now >= r.collided_until:
+                            r.in_contact = False
+                            if r.route is not None and r.paused_since is None:
+                                self.send_action(r.serial, "resumeOrder")
 
     def dark_workshop(self) -> None:
         now = time.time()
@@ -468,9 +564,7 @@ class Orchestrator:
                     continue
                 if not self.orders.allow(now):
                     continue
-                start = r.state.get("lastNodeId") or self.graph.nearest_node(
-                    r.state.get("mobileRobotPosition", {}).get("x", 0.0),
-                    r.state.get("mobileRobotPosition", {}).get("y", 0.0))
+                start = self.robot_node(r)
                 candidates = [n for n in far_targets(self.graph, start)
                               if self.graph.node_type(n) not in ("parking", "shelf", "recorder")]
                 if not candidates:
@@ -480,6 +574,11 @@ class Orchestrator:
                     r.goal = goal
         # queue maps: events drive the motion, idle robots park after 5 s
         self.mq.publish(FLEET_TOPIC, json.dumps(self.fleet.summary()), qos=0)
+
+
+def _rel_end(program: list[dict], k: int) -> float:
+    """End time of part k relative to the schedule anchor."""
+    return sum(part_dur(p) for p in program[:k + 1])
 
 
 def main() -> None:

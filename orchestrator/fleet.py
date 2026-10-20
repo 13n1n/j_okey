@@ -18,10 +18,15 @@ class RobotEntry:
         self.idle_since: float | None = None
         self.parked = False
         self.offline_blocked = False      # node block armed for this offline episode
-        self.route: list[str] | None = None
-        self.route_purpose: str = ""      # mission | wander | park
+        self.route: list[str] | None = None     # node path of the active program
+        self.route_purpose: str = ""            # mission | wander | park
         self.route_meta: dict = {}
+        self.program: list[dict] = []           # primitive parts being executed
+        self.plan_t0: float = 0.0               # schedule anchor (abs time of part 0 start)
+        self.part_index: int = 0                # parts confirmed done via events
+        self.last_order_id: str = ""
         self.wait_since: float | None = None
+        self.paused_since: float | None = None
 
     def update_state(self, state: dict, now: float) -> None:
         self.state = state
@@ -36,6 +41,9 @@ class RobotEntry:
 
     def busy(self) -> bool:
         return bool(self.state.get("driving")) or bool(self.state.get("orderId"))
+
+    def program_active(self) -> bool:
+        return self.route is not None and self.part_index < len(self.program)
 
     def summary(self) -> dict:
         if self.stuck():
