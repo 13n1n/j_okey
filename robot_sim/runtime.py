@@ -13,7 +13,7 @@ from pathlib import Path
 
 from lib.agent import RobotAgent
 from lib.models import MapGraph
-from lib.rpc import Confirm, Program, State
+from lib.rpc import Confirm, Control, Program, State
 from lib.world import Body, PhysicalWorld
 
 try:
@@ -71,10 +71,13 @@ class RobotRuntime:
     def _on_connect(self, client, userdata, flags, reason_code, properties=None) -> None:
         client.subscribe(f"uagv/{self.serial}/program", qos=1)
         client.subscribe(f"uagv/{self.serial}/confirm", qos=1)
+        client.subscribe(f"uagv/{self.serial}/control", qos=1)
 
     def _on_message(self, client, userdata, msg) -> None:
         if msg.topic.endswith("/confirm"):
             self.on_wire_confirm(msg.payload)
+        elif msg.topic.endswith("/control"):
+            self.on_wire_control(msg.payload)
         else:
             self.on_wire_program(msg.payload)
 
@@ -96,6 +99,15 @@ class RobotRuntime:
             return
         with self._lock:
             self.agent.on_confirm(confirm.node_id)
+
+    def on_wire_control(self, payload: bytes | str) -> None:
+        """Entry point for Control JSON from the broker (WASD teleop)."""
+        try:
+            control = Control.model_validate_json(payload)
+        except Exception:
+            return
+        with self._lock:
+            self.agent.receive_control(control)
 
     def _publish_state(self, state: State) -> None:
         assert self._client is not None, "start() before ticking"

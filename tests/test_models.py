@@ -22,8 +22,7 @@ def map_graph() -> MapGraph:
 
 
 def test_all_shipped_maps_load():
-    # map/archive.json is a stale pre-strict-Literal artifact, never loadable
-    for path in ("map/normal.json", "map/hardcore.json"):
+    for path in ("map/normal.json", "map/hardcore.json", "map/archive.json"):
         m = MapGraph.load(path)
         assert m.nodes and m.edges
 
@@ -203,3 +202,33 @@ def test_traffic_cost_away_discounts_distance():
     assert 0.0 < far < near  # farther from the position = cheaper
     blocked = MapGraph.traffic_cost_away((0.0, 0.0), {"b"})
     assert blocked(_edge((0.0, 0.0), (1.0, 0.0))) == math.inf
+
+
+# --- nearest_edge (offroad rejoin anchor) -----------------------------------
+def test_nearest_edge_projects_orthogonally(map_graph):
+    # the n22–n12 column edge runs at x=2.5: 0.4 m east of its middle
+    e, (px, py), dist = map_graph.nearest_edge(2.9, 3.0)
+    assert {e.start.id, e.end.id} == {"n22", "n12"}
+    assert (px, py) == (2.5, 3.0)
+    assert dist == pytest.approx(0.4)
+
+
+def test_nearest_edge_clamps_to_segment_end():
+    m = MapGraph.model_validate(RAW)  # one edge a(0.5,0.5)-b(1.5,0.5)
+    e, (px, py), dist = m.nearest_edge(2.5, 1.5)  # diagonal beyond b
+    assert (e.start.id, e.end.id) == ("a", "b")
+    assert (px, py) == (1.5, 0.5)  # the endpoint, not the infinite line
+    assert dist == pytest.approx(math.hypot(1.0, 1.0))
+
+
+def test_nearest_edge_skips_blocked_edges(map_graph):
+    blocked = map_graph.nearest_edge(2.9, 3.0, blocked_nodes={"n22", "n12"})
+    assert blocked is not None
+    e, (px, py), dist = blocked  # the n22–n23 row is second nearest (n23 free)
+    assert {e.start.id, e.end.id} == {"n22", "n23"}
+    assert (px, py) == (2.9, 2.5) and dist == pytest.approx(0.5)
+
+
+def test_nearest_edge_none_when_everything_blocked(map_graph):
+    every = {n.id for n in map_graph.nodes}
+    assert map_graph.nearest_edge(2.9, 3.0, blocked_nodes=every) is None

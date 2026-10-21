@@ -4,7 +4,7 @@ import pytest
 
 from lib.agent import RobotAgent
 from lib.models import MapGraph
-from lib.rpc import Part, Program, State
+from lib.rpc import Control, Part, Program, State
 from lib.world import TICK, Body, PhysicalWorld
 
 MAP = MapGraph.load("map/normal.json")
@@ -190,4 +190,93 @@ def test_unknown_node_part_skipped(rig):
         Part(op="move", meters=1.0, node="nope"),
         Part(op="move", meters=1.0, node="n23")]))
     run(rig, 8.0)
+    assert agent.last_node_id == "n23"
+
+
+# --- manual (WASD) control -------------------------------------------------
+def _manual(sink):
+    world, agent = _agent_at("n22", sink)
+    agent.receive_control(Control(manual=True))
+    return world, agent
+
+
+def _advance(world, agent, seconds):
+    for _ in range(int(round(seconds / TICK))):
+        world.step(TICK)
+        agent.tick(TICK)
+
+
+def test_take_control_clears_program_and_reports_control(rig):
+    world, agent, states = rig
+    agent.receive_program("rob", program_to(["n22", "n23"]))
+    run(rig, 0.2)
+    assert agent.status() == "moving"
+    agent.receive_control(Control(manual=True))
+    st = agent.build_state()
+    assert st.program_id == "" and st.manual
+    assert agent.status() == "control"
+    assert agent.checkpoint()["manual"] is True  # survives a restart
+
+
+def test_manual_drives_forward_and_backward():
+    states = []
+    world, agent = _manual(states.append)
+    x0 = agent.body.x
+    agent.receive_control(Control(move=1))
+    _advance(world, agent, 1.0)
+    assert agent.body.x == pytest.approx(x0 + 1.5, abs=0.06)  # SPEED forward
+    agent.receive_control(Control(move=-1))
+    _advance(world, agent, 0.5)
+    assert agent.body.v < 0 and agent.body.x < x0 + 1.5  # backward
+    agent.receive_control(Control(move=0))
+    _advance(world, agent, 0.1)
+    assert agent.body.speed == 0.0
+
+
+def test_manual_turn_one_press_is_at_least_five_degrees():
+    states = []
+    world, agent = _manual(states.append)
+    h0 = agent.body.heading
+    agent.receive_control(Control(turn=5))  # one key press = one step
+    _advance(world, agent, 0.2)  # a 5 deg pivot needs ~31 ms
+    assert math.isclose(agent.body.heading, h0 + math.radians(5), abs_tol=0.01)
+
+
+def test_manual_turn_cadence_is_90deg_per_second():
+    states = []
+    world, agent = _manual(states.append)
+    h0 = agent.body.heading
+    for _ in range(9):  # the UI sends one 5 deg step every 5/90 s
+        agent.receive_control(Control(turn=5))
+        _advance(world, agent, 5.0 / 90.0)
+    assert math.isclose(agent.body.heading, h0 + math.radians(45), abs_tol=0.03)
+
+
+def test_manual_turn_and_drive_combine():
+    states = []
+    world, agent = _manual(states.append)
+    agent.receive_control(Control(move=1))
+    agent.receive_control(Control(turn=-5))  # right
+    _advance(world, agent, 0.2)
+    assert agent.body.v > 0 and agent.body.heading != pytest.approx(0.0, abs=0.01)
+
+
+def test_programs_ignored_while_manual():
+    states = []
+    world, agent = _manual(states.append)
+    agent.receive_program("rob", program_to(["n22", "n23"]))
+    _advance(world, agent, 0.5)
+    assert agent.status() == "control"
+    assert agent.body.speed == 0.0  # never started the program
+    agent.receive_control(Control(manual=False))  # release: back in the fleet
+    assert agent.status() == "idle"
+    agent.receive_program("rob", program_to(["n22", "n23"]))
+    assert agent.build_state().program_id == "p1"
+
+
+def test_manual_drive_occupies_nearest_node():
+    states = []
+    world, agent = _manual(states.append)
+    agent.receive_control(Control(move=1))  # east, straight through n23
+    _advance(world, agent, 0.8)  # ~1.2 m: past n23 (1.0 m), short of n24
     assert agent.last_node_id == "n23"

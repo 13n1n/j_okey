@@ -27,11 +27,14 @@ import random
 import threading
 
 from lib.models import ACTIONS, Edge, MapGraph, PathNotFound, Task
-from lib.rpc import Part, Program, State
+from lib.rpc import Control, Part, Program, State
 from lib.singleton import PyMemoizedSafe
 from lib.world import angle_diff
 from server.robot import Robot
 from server.transport import connect_broker
+
+AT_NODE = 0.35  # m: farther from the last node = offroad (rejoin via nearest edge)
+MIN_HOP = 0.05  # m: blind moves shorter than this are not worth a part
 
 
 class Dispatcher(metaclass=PyMemoizedSafe):
@@ -178,12 +181,45 @@ class Dispatcher(metaclass=PyMemoizedSafe):
             if robot is None or not robot.state.program_id:
                 return False
             robot.publish_program(Program(program_id="", serial_number=serial))
-            task = self.journal.get(robot.task_id or "")
-            robot.task_id = None
-            robot.program = None
-            if task is not None and self._active_task_id == task.id:
-                self._cancel_active_task()
+            self._drop_robot_task(robot)
             return True
+
+    def _drop_robot_task(self, robot: Robot) -> None:
+        """Forget the robot's in-flight order and settle its bookkeeping
+        (cancelled only when it was THE active task; give-way orders keep
+        their own lifecycle, as in cancel_robot)."""
+        task = self.journal.get(robot.task_id or "")
+        robot.task_id = None
+        robot.program = None
+        if task is not None and self._active_task_id == task.id:
+            self._cancel_active_task()
+
+    # --- manual control ---------------------------------------------------------
+    def take_control(self, serial: str) -> Robot:
+        """WASD teleoperation, idle robots only: the robot turns into a
+        stuck-like obstacle — dispatch never assigns it work or orders it
+        aside. Refuses non-idle robots (ValueError): busy ones keep their
+        task, and an already-controlled one (manual -> not idle) blocks a
+        second operator."""
+        with self._lock:
+            robot = self.map.robots.get(serial)
+            if robot is None:
+                raise ValueError(f"no such robot {serial!r}")
+            if not robot.idle():
+                raise ValueError(f"robot {serial!r} is busy")
+            robot.manual = True  # first: closes the idle race with _assign
+            robot.publish_control(Control(manual=True))
+            return robot
+
+    def release_control(self, serial: str) -> Robot:
+        """Back to the fleet: the robot idles and is assignable again."""
+        with self._lock:
+            robot = self.map.robots.get(serial)
+            if robot is None:
+                raise ValueError(f"no such robot {serial!r}")
+            robot.manual = False
+            robot.publish_control(Control(manual=False))
+            return robot
 
     def _cancel_active_task(self) -> None:
         task = self.journal.get(self._active_task_id or "")
@@ -208,12 +244,19 @@ class Dispatcher(metaclass=PyMemoizedSafe):
             return sorted(self.journal.values(), key=lambda t: t.created_at)
 
     # --- compilation ---------------------------------------------------------------
-    def _compile(self, task: Task, serial: str, start_node: str, heading: float) -> Program:
+    def _compile(self, task: Task, serial: str, start_node: str, heading: float,
+                 position: tuple[float, float] | None = None) -> Program:
         """Route -> flat RPC parts: rotate + move per hop, dwell at the goal.
         An empty route (goal == current node) is the stay move: a 1 s wait.
+        An offroad `position` (farther than AT_NODE from `start_node`) first
+        rejoins the graph through the nearest edge with a free endpoint.
         shortcut: assumes unit axis-aligned edges (true for all shipped maps)."""
         parts: list[Part] = []
         heading %= 2 * math.pi
+        if position is not None:
+            node = self.map.node(start_node)
+            if math.hypot(position[0] - node.x, position[1] - node.y) > AT_NODE:
+                start_node, parts, heading = self._rejoin(position, heading, serial)
         prev = start_node
         for node_id in self.map.shortest_path(start_node, task.node,
                                               exclude_serial=serial)[1:]:
@@ -231,6 +274,36 @@ class Dispatcher(metaclass=PyMemoizedSafe):
             parts.append(Part(op=task.action, seconds=task.duration))
         return Program(program_id=task.id, priority=task.priority,
                        serial_number=serial, parts=parts)
+
+    def _rejoin(self, position: tuple[float, float], heading: float,
+                serial: str) -> tuple[str, list[Part], float]:
+        """Offroad robot -> graph: rotate + blind move orthogonal onto the
+        nearest edge with a free endpoint, then rotate + move along that
+        edge to the free endpoint nearest the landing point — the route
+        search starts there. No free endpoint anywhere -> PathNotFound
+        (the caller re-enqueues, the usual traffic-blocked semantics)."""
+        busy = self.map.busy_nodes(exclude_serial=serial)
+        found = self.map.nearest_edge(*position, blocked_nodes=busy)
+        if found is None:
+            raise PathNotFound(f"offroad {serial!r}: no edge with a free endpoint")
+        edge, (px, py), dist = found
+        ends = sorted((edge.start, edge.end),
+                      key=lambda n: (n.x - px) ** 2 + (n.y - py) ** 2)
+        entry = ends[1] if ends[0].id in busy else ends[0]
+        parts: list[Part] = []
+
+        def face(bearing: float, heading: float) -> float:
+            deg = math.degrees(angle_diff(bearing, heading))
+            if abs(deg) > 0.5:
+                parts.append(Part(op="rotate", deg=round(deg)))
+            return bearing
+
+        if dist > MIN_HOP:  # orthogonal hop onto the edge (skip when on it)
+            heading = face(math.atan2(py - position[1], px - position[0]), heading)
+            parts.append(Part(op="move", meters=round(dist, 2)))
+        heading = face(math.atan2(entry.y - py, entry.x - px), heading)
+        parts.append(Part(op="move", meters=1.0, node=entry.id))
+        return entry.id, parts, heading
 
     # --- confirm handshake ----------------------------------------------------------
     def _resolve_gate(self, robot: Robot) -> None:
@@ -291,9 +364,10 @@ class Dispatcher(metaclass=PyMemoizedSafe):
         internal path)."""
         task = Task(node=node_id, seq=next(self._seq))
         start = robot.state.last_node_id or self.map.parking_ids()[0]
-        heading = (robot.state.agv_position.theta
-                   if robot.state.agv_position else 0.0)
-        program = self._compile(task, robot.serial, start, heading)
+        pos = robot.state.agv_position
+        heading = pos.theta if pos else 0.0
+        program = self._compile(task, robot.serial, start, heading,
+                                (pos.x, pos.y) if pos else None)
         self._activate(robot, task, program)
         return task
 
@@ -364,9 +438,11 @@ class Dispatcher(metaclass=PyMemoizedSafe):
                     self._queue.put(task)  # nobody idle: back in the queue
                     return
             start = robot.state.last_node_id or self.map.parking_ids()[0]
-            heading = robot.state.agv_position.theta if robot.state.agv_position else 0.0
+            pos = robot.state.agv_position
+            heading = pos.theta if pos else 0.0
             try:
-                program = self._compile(task, robot.serial, start, heading)
+                program = self._compile(task, robot.serial, start, heading,
+                                        (pos.x, pos.y) if pos else None)
             except PathNotFound as exc:
                 self._queue.put(task)  # busy traffic: retry on a later trigger
                 parked.add(task.id)

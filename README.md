@@ -46,14 +46,18 @@ lib/                     shared domain (pure python + pydantic, no FastAPI) —
 │                        as it advances; edges touching those cost inf;
 │                        start == goal = the stay move; PathNotFound
 │                        carries the blockers on the traffic-free path) +
-│                        cost staticmethods: traffic_cost(busy) and
+│                        nearest_edge(x, y, blocked) (closest point on the
+│                        closest edge with a free endpoint — the orthogonal
+│                        anchor an offroad robot rejoins the graph through)
+│                        + cost staticmethods: traffic_cost(busy) and
 │                        traffic_cost_away(position, busy) (distance
 │                        discount — used for give-way routing) + Task
 │                        (comparable: __lt__ = priority desc, FIFO)
 ├── rpc.py               wire protocol (VDA5050-flavoured, camelCase): Program
 │                        of flat parts — rotate/move/wait/grab/drop — State
-│                        (with the gated flag), and Confirm (dispatcher
-│                        release of a node departure)
+│                        (with the gated flag), Confirm (dispatcher release
+│                        of a node departure) and Control (WASD teleop:
+│                        mode switch + move/turn setpoints)
 ├── world.py             deterministic robot-side physics: fixed dt,
 │                        non-holonomic body (forward/backward only, 1.5 m/s,
 │                        infinite accel), 160 deg/s pivot, inelastic
@@ -62,7 +66,10 @@ lib/                     shared domain (pure python + pydantic, no FastAPI) —
                           wait/grab/drop are timed dwells, 15 Hz State
                           emission; node departures gated — the robot holds
                           each node it occupies (rotates/waits may still
-                          prepare) until the dispatcher confirms it
+                          prepare) until the dispatcher confirms it; manual
+                          (WASD) mode overrides everything: programs ignored,
+                          motion setpoints only, the nearest node passed
+                          becomes the occupied one
 server/
 ├── dispatcher.py        the dispatcher, part of the web server:
 │                        metaclass=PyMemoizedSafe singleton (lib/singleton.py,
@@ -79,11 +86,18 @@ server/
 │                        robots dict on the MapGraph). Confirm handshake:
 │                        free next hop -> Confirm; blocked -> flash a
 │                        recompiled route (emergency reroute); no
-│                        alternative -> the robot holds until traffic clears
+│                        alternative -> the robot holds until traffic clears.
+│                        Offroad robots (> 0.35 m from their node, e.g.
+│                        parked somewhere by manual control) rejoin the
+│                        graph on their next order: orthogonal blind hop
+│                        onto the nearest edge with a free endpoint, then
+│                        along that edge to the free endpoint nearest the
+│                        landing point — the route search starts there
 ├── transport.py         connect_broker (the one shared MQTT client) +
 │                        abstract MqttTransport: a per-robot wire over it
 │                        (<topic>/state subscription with its own callback,
-│                        <topic>/program + <topic>/confirm publishing)
+│                        <topic>/program + <topic>/confirm + <topic>/control
+│                        publishing)
 ├── robot.py             Robot(MqttTransport, RobotRecord): one dispatcher-side
 │                        robot — record + wire mixin, `status` property,
 │                        remaining_route(); registered/unregistered by the
@@ -94,7 +108,8 @@ server/
 │                        no app.state — the dispatcher singleton realizes
 │                        itself lazily
 ├── api.py               REST routes (thin): module MAP singleton + memoized
-│                        dispatcher dependency
+│                        dispatcher dependency; POST /api/map = soft reload
+│                        (pods swept, dispatchers dropped, MAP rebound)
 ├── robots_factory.py    PodmanRobotFactory: one labelled container per robot
 │                        (capped: 1 CPU, 128 MB RAM), started through the
 │                        podman socket; destroy -> rm -f; stats() -> pod
@@ -107,15 +122,19 @@ server/
                           action nodes, robots drawn at their last reported
                           pose (no interpolation), click on a node = spawn
                           event there (selected robot = direct order to
-                          it), "stats" page: per-pod table (CPU/RAM free,
+                          it), inspector "Take Control" + WASD teleop
+                          (W/S drive, A/D turn 90 deg/s in 5 deg steps),
+                          map dropdown = soft reload + forced window
+                          reload, "stats" page: per-pod table (CPU/RAM free,
                           uptime green / downtime orange) replacing the
                           map area
 robot_sim/
 ├── runtime.py           ROS-free runtime: shared world+agent + embedded MQTT
-│                        (program + confirm subscriptions) + restart
-│                        checkpoint (pose/rotation/program progress/gate,
-│                        15 Hz, container-local — a restarted container
-│                        resumes its task or idles from the last pose)
+│                        (program + confirm + control subscriptions) +
+│                        restart checkpoint (pose/rotation/program
+│                        progress/gate + manual flag, 15 Hz, container-local
+│                        — a restarted container resumes its task or idles
+│                        from the last pose)
 └── node.py              rclpy shell (params, ~/pose, ~/status topics)
 deploy: Containerfile (dispatch | robot build targets), compose.yaml,
 mosquitto.conf — all at repo root
@@ -130,6 +149,8 @@ without a state counts as `offline` again.
 | Method & path | What it does |
 |---|---|
 | `GET /api/map` | warehouse graph (nodes, edges, bounds) |
+| `GET /api/maps` | available map names (map/*.json) |
+| `POST /api/map` | `{name}` soft reload: every robot pod swept, every dispatcher (journal, queue, fleet) dropped, MAP rebound; the UI force-reloads the window |
 | `GET /api/state` | fleet snapshot: robots, routes, action nodes, queue count |
 | `GET /api/stats` | per-pod statistics: cpuFreePct, ramFreePct, uptime (down when not running) |
 | `GET /api/queue` | queued tasks in dispatch order |
@@ -142,17 +163,23 @@ without a state counts as `offline` again.
 | `POST /api/robots/{serial}/goto` | direct order `{node}` for that robot — 409 when busy, or blocked with no idle blocker; idle blockers give way (ordered aside) and the order queues until the path frees, waiting for its own robot (never reassigned) |
 | `DELETE /api/robots/{serial}` | remove a robot |
 | `POST /api/robots/{serial}/orders/cancel` | cancel the robot's active order |
+| `POST /api/robots/{serial}/control` | WASD teleoperation: `{manual: true/false}` takes/releases — take is idle-robots-only (409 when busy; a controlled robot is not idle, so a second operator is refused too); while controlled the robot reports `control` status — a stuck-like obstacle traffic routes around, never assigned work or ordered aside; `{move: -1..1}` / `{turn: deg}` are motion setpoints (409 unless under control) |
 
 `wait`/`grab`/`drop` actions all dwell for `duration` seconds at the node
 (the action is simulated by a timer on the robot). A task whose goal is the
 robot's own node is the stay move: a 1 s wait there. Action nodes are
 painted orange in the UI, the whole route is drawn as an orange polyline.
+Manual control: the UI sends W/S as `{move: ±1|0}` on keydown/keyup and
+A/D as one `{turn: ±5}` every 5/90 s while held — one 90 deg/s stream of
+5 deg steps, and even a single tap turns at least 5 deg. A robot parked
+off the graph when released rejoins it on its next order (orthogonal hop
+onto the nearest free edge, then along the edge to a node).
 
 ## Intentionally out of scope (v0.1)
 
 Parallel-order arbitration beyond any-idle-robot, hard node/edge
-reservations with leases, deadlock avoidance beyond hold-and-yield, WASD
-teleoperation, battery, persistence. Traffic handling: occupancy is soft
+reservations with leases, deadlock avoidance beyond hold-and-yield,
+battery, persistence. Traffic handling: occupancy is soft
 but enforced at every node departure — a route may not cross another
 robot's current node or remaining route (an offline robot keeps its
 reservation); a blocked assignment re-enqueues, and a robot already en

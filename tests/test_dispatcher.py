@@ -1,10 +1,13 @@
+import math
 import uuid
 
 import pytest
 
+from lib.agent import RobotAgent
 from lib.models import MapGraph, PathNotFound, Task
 from lib.protos import RoboProto
 from lib.rpc import AgvPosition, State
+from lib.world import TICK, Body, PhysicalWorld
 from server.dispatcher import Dispatcher
 from server.transport import MqttTransport
 
@@ -140,6 +143,85 @@ def test_compile_straight_no_rotate():
     task = Task(id="t2", node="n23")  # east, robot faces east
     program = d._compile(task, "r1", "n22", heading=0.0)
     assert [p.op for p in program.parts] == ["move"]
+
+
+# --- offroad rejoin (e.g. after manual control) -----------------------------
+def test_compile_offroad_rejoins_orthogonally():
+    d = make_dispatcher()
+    task = Task(id="t9", node="n20")
+    # offroad east of the n23–n13 column edge: 0.4 m orthogonal hop onto
+    # it, then along the edge up to n13 (0.1 m from the landing point)
+    program = d._compile(task, "r1", "n22", heading=0.0, position=(3.1, 3.4))
+    ops = [(p.op, p.deg, p.meters, p.node) for p in program.parts]
+    assert ops[0] == ("move", None, 0.4, None)     # blind orthogonal hop
+    assert ops[1] == ("rotate", 90.0, None, None)  # face north, along the edge
+    assert ops[2] == ("move", None, 1.0, "n13")    # the rejoin node
+    assert program.route()[0] == "n13"             # search starts there
+    assert program.route()[-1] == "n20"
+
+
+def test_compile_on_edge_skips_orthogonal_hop():
+    d = make_dispatcher()
+    task = Task(id="t10", node="n20")
+    # parked mid-edge on the n22–n12 column: on an edge already, just drive
+    # along it to the nearer endpoint
+    program = d._compile(task, "r1", "n22", heading=0.0, position=(2.5, 3.1))
+    ops = [(p.op, p.deg, p.meters, p.node) for p in program.parts]
+    assert ops[0] == ("rotate", 90.0, None, None)  # north, along the edge
+    assert ops[1] == ("move", None, 1.0, "n12")
+    assert program.route()[0] == "n12"
+
+
+def test_compile_offroad_avoids_busy_entry():
+    d = make_dispatcher()
+    add_robot(d, "r2", "n13")  # sits on the would-be entry node
+    program = d._compile(Task(id="t11", node="n20"), "r1", "n22",
+                         heading=0.0, position=(3.1, 3.4))
+    assert program.route()[0] == "n23"  # other endpoint of the same edge
+
+
+def test_compile_offroad_all_entries_blocked():
+    d = make_dispatcher()
+    for n in d.map.nodes:
+        add_robot(d, f"b{n.id}", n.id)
+    with pytest.raises(PathNotFound):
+        d._compile(Task(id="t12", node="n20"), "r1", "n22",
+                   heading=0.0, position=(3.1, 3.4))
+
+
+def test_compile_at_node_position_changes_nothing():
+    d = make_dispatcher()
+    task = Task(id="t13", node="n12")
+    plain = d._compile(task, "r1", "n22", heading=0.0)
+    near = d._compile(task, "r1", "n22", heading=0.0, position=(2.6, 2.4))
+    assert near.parts == plain.parts  # within AT_NODE: the old behaviour
+
+
+def test_offroad_program_drives_orthogonally_then_route():
+    d = make_dispatcher()
+    program = d._compile(Task(id="t14", node="n20"), "r1", "n22",
+                         heading=0.0, position=(3.1, 3.4))
+    world = PhysicalWorld(d.map.bounds)
+    states = []
+    body = world.add_body(Body(3.1, 3.4))  # offroad, facing east
+
+    def sink(st):
+        states.append(st)
+        if st.gated:  # test dispatcher: confirm every held node instantly
+            agent.on_confirm(st.last_node_id)
+
+    agent = RobotAgent("r1", body, d.map, sink)
+    agent.set_last_known_node("n22")
+    agent.receive_program("r1", program)
+    for _ in range(int(45 / TICK)):  # auto-confirm every held node
+        world.step(TICK)
+        agent.tick(TICK)
+        if agent.last_node_id == "n20":
+            break
+    assert agent.last_node_id == "n20"
+    landed = min(math.hypot(s.agv_position.x - 3.5, s.agv_position.y - 3.4)
+                 for s in states if s.agv_position)
+    assert landed < 0.2  # the drive passed through the orthogonal landing point
 
 
 def test_task_assigned_on_submit_to_idle_robot():
@@ -537,3 +619,65 @@ def test_auto_events():
     d.auto_events = True
     report(d, "r1")  # any idle state with an empty queue spawns an event
     assert len(d.queued()) + (1 if d.snapshot()["activeTask"] else 0) >= 1
+
+
+# --- manual (WASD) control -------------------------------------------------
+def test_take_control_idle_only_and_freezes_robot(monkeypatch):
+    sent = []
+    monkeypatch.setattr(MqttTransport, "publish_control",
+                        lambda self, c: sent.append(c))
+    d = make_dispatcher()
+    add_robot(d, "r1", "n22")
+    t = d.submit_task("n00")
+    report(d, "r1", program_id=t.id)
+    with pytest.raises(ValueError, match="busy"):  # busy robot: keep the task
+        d.take_control("r1")
+    assert t.status == "active" and d.map.robots["r1"].task_id == t.id
+    report(d, "r1", program_id="", node_id="n00")  # finished -> idle
+    d.take_control("r1")
+    robot = d.map.robots["r1"]
+    assert sent and sent[0].manual is True
+    assert robot.manual and not robot.idle() and robot.status == "control"
+    assert robot.task_id is None and robot.program is None
+    with pytest.raises(ValueError, match="busy"):
+        d.take_control("r1")  # already controlled (manual -> not idle): 2nd operator out
+    t2 = d.submit_task("n01")  # a controlled robot never picks up work
+    assert t2.status == "queued" and d.snapshot()["activeTask"] is None
+    row = next(r for r in d.snapshot()["robots"] if r["serial"] == "r1")
+    assert row["status"] == "control"
+    d.release_control("r1")
+    assert sent[-1].manual is False and not robot.manual
+    report(d, "r1")  # idle again: the queued task activates
+    assert t2.status == "active"
+
+
+def test_take_control_unknown_robot():
+    d = make_dispatcher()
+    with pytest.raises(ValueError, match="no such robot"):
+        d.take_control("ghost")
+
+
+def test_controlled_robot_is_obstacle_traffic_avoids(monkeypatch):
+    d = make_dispatcher()
+    add_robot(d, "blocker", "n12")  # on the direct way north
+    add_robot(d, "r1", "n22")
+    d.take_control("blocker")
+    with pytest.raises(ValueError, match="busy"):
+        d.goto("blocker", "n22")  # stuck-like: dispatch cannot order it
+    t = d.goto("r1", "n02")  # routed around the controlled obstacle
+    assert t.status == "active"
+    route = d.map.robots["r1"].program.route()
+    assert "n12" not in route
+
+
+def test_controlled_robot_never_ordered_aside(monkeypatch):
+    d = make_dispatcher()
+    add_robot(d, "blocker", "n22")
+    add_robot(d, "r1", "n26")
+    d.take_control("blocker")
+    orders = []
+    monkeypatch.setattr(MqttTransport, "publish_program",
+                        lambda self, p: orders.append(self.serial))
+    with pytest.raises(PathNotFound):
+        d.goto("r1", "n22")  # give-way finds no idle blocker to clear
+    assert "blocker" not in orders

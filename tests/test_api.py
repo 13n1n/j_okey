@@ -157,3 +157,74 @@ def test_robot_completion_finishes_task_via_api(client):
     assert hist[t["id"]]["status"] == "done"
     snap = client.get("/api/state").json()
     assert all(x["status"] in ("idle", "offline") for x in snap["robots"])
+
+
+# --- manual (WASD) control -------------------------------------------------
+def test_manual_control_take_release_and_motion(client):
+    client.post("/api/robots")
+    serial = client.get("/api/state").json()["robots"][0]["serial"]
+    assert client.post(f"/api/robots/{serial}/control",
+                       json={"move": 1}).status_code == 409  # not under control
+    assert client.post("/api/robots/ghost/control",
+                       json={"manual": True}).status_code == 404
+    assert client.post(f"/api/robots/{serial}/control",
+                       json={"manual": True}).json() == {"manual": True}
+    row = next(x for x in client.get("/api/state").json()["robots"]
+               if x["serial"] == serial)
+    assert row["status"] == "control"
+    assert client.post(f"/api/robots/{serial}/control",
+                       json={"manual": True}).status_code == 409  # 2nd operator out
+    assert client.post(f"/api/robots/{serial}/control", json={"move": 1}).status_code == 200
+    assert client.post(f"/api/robots/{serial}/control", json={"turn": 5}).status_code == 200
+    assert client.post(f"/api/robots/{serial}/control", json={"move": 2}).status_code == 422
+    assert client.post(f"/api/robots/{serial}/control", json={"turn": 90}).status_code == 422
+    client.post(f"/api/robots/{serial}/control", json={"manual": False})
+    row = next(x for x in client.get("/api/state").json()["robots"]
+               if x["serial"] == serial)
+    assert row["status"] in ("idle", "offline")
+
+
+def test_take_control_busy_robot_409_keeps_task(client):
+    client.post("/api/robots")
+    t = client.post("/api/tasks", json={"node": "n00"}).json()
+    busy = next(x for x in client.get("/api/state").json()["robots"]
+                if x["programId"] != "-")
+    assert client.post(f"/api/robots/{busy['serial']}/control",
+                       json={"manual": True}).status_code == 409
+    hist = {x["id"]: x for x in client.get("/api/tasks").json()}
+    assert hist[t["id"]]["status"] == "active"  # the task survived
+
+
+def test_controlled_robot_gets_no_new_work(client):
+    client.post("/api/robots")
+    serial = client.get("/api/state").json()["robots"][0]["serial"]
+    client.post(f"/api/robots/{serial}/control", json={"manual": True})
+    client.post("/api/tasks", json={"node": "n00"})
+    snap = client.get("/api/state").json()
+    assert all(x["programId"] == "-" for x in snap["robots"])
+    assert snap["queuedTasks"] == 1
+
+
+# --- map switching (soft reload) --------------------------------------------
+def test_maps_endpoint_lists_shipped_maps(client):
+    maps = client.get("/api/maps").json()
+    assert {"normal", "hardcore", "archive"} <= set(maps)
+
+
+def test_map_switch_soft_reloads_the_server(client):
+    client.post("/api/robots")
+    client.post("/api/tasks", json={"node": "n00"})
+    assert len(client.get("/api/state").json()["robots"]) == 1
+    r = client.post("/api/map", json={"name": "hardcore"})
+    assert r.status_code == 200 and r.json()["name"] == "hardcore"
+    assert client.get("/api/map").json()["name"] == "hardcore"
+    assert len(client.get("/api/map").json()["nodes"]) == 20
+    assert client.get("/api/state").json()["robots"] == []  # fleet swept
+    assert client.get("/api/state").json()["queuedTasks"] == 0  # journal died
+    assert client.get("/api/tasks").json() == []
+    assert client.get("/api/stats").json() == []  # pods swept
+    assert client.post("/api/map", json={"name": "nope"}).status_code == 422
+    assert client.post("/api/map", json={"name": "../lib/rpc"}).status_code == 422
+    assert client.post("/api/map", json={"name": "normal"}).json()["name"] == "normal"
+    client.post("/api/robots")  # spawning works again on the fresh map
+    assert len(client.get("/api/state").json()["robots"]) == 1

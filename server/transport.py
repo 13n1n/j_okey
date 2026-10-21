@@ -1,13 +1,14 @@
 """The one shared MQTT client plus per-robot wires over it: programs and
-node-departure confirms go down uagv/<serial>/program and /confirm,
-telemetry comes up uagv/<serial>/state with a per-subscription callback
+node-departure confirms go down uagv/<serial>/program and /confirm, WASD
+controls down uagv/<serial>/control, telemetry comes up
+uagv/<serial>/state with a per-subscription callback
 (paho message_callback_add).
 """
 from abc import ABC, abstractmethod
 
 import paho.mqtt.client as mqtt
 
-from lib.rpc import Confirm, Program, State
+from lib.rpc import Confirm, Control, Program, State
 
 
 def connect_broker(host: str, port: int = 1883):
@@ -49,6 +50,10 @@ class MqttTransport(ABC):
     def publish_confirm(self, node_id: str) -> None:
         self._mqtt.publish(f"{self.topic}/confirm",
                            Confirm(node_id=node_id).model_dump_json(by_alias=True), qos=1)
+
+    def publish_control(self, control: Control) -> None:
+        self._mqtt.publish(f"{self.topic}/control",
+                           control.model_dump_json(by_alias=True, exclude_none=True), qos=1)
 
     def close(self) -> None:
         self._mqtt.message_callback_remove(f"{self.topic}/state")

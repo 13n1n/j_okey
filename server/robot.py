@@ -16,6 +16,7 @@ class RobotRecord:
         self.updated = 0.0
         self.program: Program | None = None
         self.task_id: str | None = None
+        self.manual = False  # WASD teleoperation: untouchable obstacle
 
     def apply(self, state: State) -> None:
         self.state = state
@@ -27,7 +28,9 @@ class RobotRecord:
     def idle(self) -> bool:
         # task_id set = program in flight, acceptance not yet back: not idle,
         # or the next _assign() call overwrites the pending task
-        return self.connected() and self.task_id is None and not self.state.program_id
+        # manual = a human is driving: never hand it work
+        return (self.connected() and self.task_id is None
+                and not self.state.program_id and not self.manual)
 
 
 class Robot(MqttTransport, RobotRecord):
@@ -48,6 +51,8 @@ class Robot(MqttTransport, RobotRecord):
     def status(self) -> str:
         if not self.connected():
             return "offline"
+        if self.manual:
+            return "control"  # stuck-like: traffic avoids it, dispatch can't
         st = self.state
         if st.errors:
             return "error"

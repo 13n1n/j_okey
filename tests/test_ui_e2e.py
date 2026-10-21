@@ -2,6 +2,7 @@
 Robots are the conftest fakes; the out-of-scope container/MQTT layer is
 mocked, the server itself is real (uvicorn in a thread)."""
 import threading
+import time
 
 import pytest
 
@@ -12,7 +13,7 @@ from server.dispatcher import Dispatcher
 pytest.importorskip("playwright.sync_api")
 from playwright.sync_api import sync_playwright  # noqa: E402
 
-from tests.conftest import install_fake_robots  # noqa: E402
+from tests.conftest import WIRE_CONTROLS, install_fake_robots  # noqa: E402
 
 
 @pytest.fixture(scope="module")
@@ -115,6 +116,84 @@ def test_ui_full_pipeline(base_url):
             "() => document.getElementById('pause-events-btn').classList.contains('active')",
             timeout=10000)
         page.click("#pause-events-btn")
+
+        browser.close()
+    assert not errors, f"browser errors: {errors[:5]}"
+
+
+def _wire_has(**fields) -> bool:
+    return any(all(c.get(k) == v for k, v in fields.items())
+               for msgs in WIRE_CONTROLS.values() for c in msgs)
+
+
+def test_ui_manual_control_and_map_switch(base_url):
+    errors = []
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        page = browser.new_page()
+        page.on("console", lambda m: errors.append(m.text) if m.type == "error" else None)
+        page.on("pageerror", lambda e: errors.append(str(e)))
+        page.goto(base_url, wait_until="domcontentloaded")
+
+        # the first test left its robot busy: its Take Control is disabled
+        page.click("#fleet-tbody tr:first-child td")
+        page.wait_for_function(
+            "() => [...document.querySelectorAll('#inspector-content button')]"
+            ".some(b => b.textContent === 'Take Control' && b.disabled)", timeout=10000)
+
+        # a robot to drive: take control is idle-robots-only -> pick an idle one
+        page.click("#add-robot-btn")
+        page.wait_for_function(
+            "() => document.querySelectorAll('#fleet-tbody tr').length === 2", timeout=10000)
+        serial = page.evaluate(
+            "() => fetch('/api/state').then(r => r.json())"
+            ".then(d => d.robots.find(x => x.status === 'idle').serial)")
+        page.locator("#fleet-tbody tr", has_text=serial).first.click()
+        page.click("text=Take Control")
+        page.wait_for_function(
+            "() => document.getElementById('inspector-content').textContent"
+            ".includes('Release Control')", timeout=10000)
+
+        # WASD relays to the robot wire: 'a' turns (+5 deg per step), 'w' drives
+        WIRE_CONTROLS.clear()
+        page.keyboard.down("a")
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and not _wire_has(turn=5):
+            time.sleep(0.05)
+        page.keyboard.up("a")
+        assert _wire_has(turn=5), "one A press must rotate at least 5 deg"
+        page.keyboard.down("w")
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and not _wire_has(move=1):
+            time.sleep(0.05)
+        page.keyboard.up("w")
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and not _wire_has(move=0):
+            time.sleep(0.05)  # keyup stops the robot
+        assert _wire_has(move=1) and _wire_has(move=0)
+
+        # release, then back to "Take Control"
+        page.click("text=Release Control")
+        page.wait_for_function(
+            "() => fetch('/api/state').then(r => r.json())"
+            ".then(d => d.robots[0].status !== 'control')", timeout=10000)
+
+        # map dropdown: switching soft-reloads (fleet swept, window reloaded)
+        page.select_option("#map-select", "hardcore")
+        page.wait_for_function(
+            "() => fetch('/api/map').then(r => r.json()).then(m => m.name === 'hardcore')",
+            timeout=10000)
+        page.wait_for_function(
+            "() => document.getElementById('map-select').value === 'hardcore'",
+            timeout=10000)
+        page.wait_for_function(
+            "() => fetch('/api/state').then(r => r.json()).then(d => d.robots.length === 0)",
+            timeout=10000)
+        # and back, so later runs (and the stats page) start clean
+        page.select_option("#map-select", "normal")
+        page.wait_for_function(
+            "() => fetch('/api/map').then(r => r.json()).then(m => m.name === 'normal')",
+            timeout=10000)
 
         browser.close()
     assert not errors, f"browser errors: {errors[:5]}"

@@ -8,12 +8,15 @@ dwells. Works identically inside the local sim and the ROS2 node.
 Node departures are gated: on accepting a program and on occupying a node
 the robot holds (rotate/wait parts may still prepare) until the dispatcher
 confirms the node it stands on.
+
+Manual (WASD) control overrides all of that: while teleoperated the agent
+ignores programs and follows motion setpoints only.
 """
 import math
 from collections.abc import Callable
 
 from lib.models import MapGraph
-from lib.rpc import AgvPosition, Error, Program, State
+from lib.rpc import AgvPosition, Control, Error, Program, State
 from lib.world import Body, angle_diff
 
 SPEED = 1.5  # m/s, constant, forward only
@@ -21,11 +24,13 @@ ALIGNED = math.radians(2.0)  # heading tolerance: rotate part considered done
 REACH = 0.15  # m: move part target considered reached
 STATE_PERIOD = 1.0 / 15.0  # s: state emission rate (>= 15 Hz telemetry)
 GRIND_LIMIT = 0.5  # s of pushing into a wall before flagging an error
+NEAR_NODE = 0.35  # m: a manually driven robot occupies the nearest node
 
 IDLE = "idle"
 MOVING = "moving"
 WAITING = "waiting"
 ERROR = "error"
+CONTROL = "control"
 
 
 class RobotAgent:
@@ -45,14 +50,34 @@ class RobotAgent:
         self._state_timer = 0.0
         self._last_known_node = ""
         self._gate: str | None = None  # node held until dispatcher confirm
+        self._manual = False  # WASD teleoperation active (programs ignored)
+        self._manual_move = 0  # -1/0/1 while manual
+        self._manual_heading: float | None = None  # accumulated turn target
 
     # --- program intake -------------------------------------------------------
     def receive_program(self, serial: str, program: Program) -> None:
+        if self._manual:
+            return  # a human is driving: no program may interrupt
         self._reset()
         if program.parts:  # empty parts = cancel
             self._program = program
             self._gate = self._last_known_node or None  # departure needs confirm
         self._sink(self.build_state())  # report acceptance/cancellation immediately
+
+    def receive_control(self, control: Control) -> None:
+        """Manual teleoperation: mode switch or one motion setpoint."""
+        if control.manual is not None:
+            self._reset()
+            self._manual = control.manual
+        elif self._manual:
+            if control.move is not None:
+                self._manual_move = control.move
+            if control.turn:
+                base = self._manual_heading if self._manual_heading is not None \
+                    else self.body.heading
+                self._manual_heading = (base + math.radians(control.turn)) \
+                    % (2.0 * math.pi)
+        self._sink(self.build_state())
 
     def on_confirm(self, node_id: str) -> None:
         """Dispatcher released the gate for `node_id`; stale ids ignored."""
@@ -68,10 +93,14 @@ class RobotAgent:
         self._errors = []
         self._grind_time = 0.0
         self._gate = None
+        self._manual_move = 0
+        self._manual_heading = None
 
     # --- simulation ----------------------------------------------------------
     def tick(self, dt: float) -> None:
-        if self._dwell > 0.0:
+        if self._manual:
+            self._tick_manual(dt)
+        elif self._dwell > 0.0:
             self.body.command(0.0, self.body.heading)
             self._track_grind(0.0)
             self._dwell -= dt
@@ -83,6 +112,18 @@ class RobotAgent:
             self.body.command(0.0, self.body.heading)
             self._track_grind(0.0)
         self._emit_state(dt)
+
+    def _tick_manual(self, dt: float) -> None:
+        """Teleoperated: human setpoints only; the nearest node passed
+        becomes the occupied one, so dispatch traffic avoids the driver."""
+        heading = self._manual_heading if self._manual_heading is not None \
+            else self.body.heading
+        self.body.command(SPEED * self._manual_move, heading)
+        self._track_grind(dt if self._manual_move else 0.0)
+        near = min(self.map.nodes,
+                   key=lambda n: (n.x - self.body.x) ** 2 + (n.y - self.body.y) ** 2)
+        if math.hypot(near.x - self.body.x, near.y - self.body.y) <= NEAR_NODE:
+            self._last_known_node = near.id
 
     def _execute(self, dt: float) -> None:
         program = self._program
@@ -172,6 +213,8 @@ class RobotAgent:
 
     # --- state ----------------------------------------------------------------
     def status(self) -> str:
+        if self._manual:
+            return CONTROL
         if self._errors:
             return ERROR
         if self._dwell > 0.0:
@@ -198,6 +241,7 @@ class RobotAgent:
             "dwell": self._dwell,
             "lastNode": self._last_known_node,
             "gate": self._gate,
+            "manual": self._manual,
         }
 
     def restore(self, checkpoint: dict) -> None:
@@ -210,6 +254,8 @@ class RobotAgent:
         self._dwell = checkpoint.get("dwell", 0.0)
         self._last_known_node = checkpoint.get("lastNode", "")
         self._gate = checkpoint.get("gate")
+        self._manual = bool(checkpoint.get("manual"))  # stays an obstacle;
+        # the human re-releases it from the UI once reconnected
 
     def build_state(self) -> State:
         return State(
@@ -223,6 +269,7 @@ class RobotAgent:
             driving=(self._program is not None and self._dwell <= 0.0),
             waiting=self._dwell > 0.0,
             gated=self._gate is not None,
+            manual=self._manual,
             errors=[e.model_copy() for e in self._errors],
         )
 

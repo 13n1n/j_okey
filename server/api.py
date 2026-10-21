@@ -2,11 +2,14 @@
 dispatcher), no logic here."""
 import os
 import random
+import re
+from pathlib import Path
 
 from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel, field_validator
+from pydantic import BaseModel, Field, field_validator
 
 from lib.models import ACTIONS, MapGraph, PathNotFound
+from lib.rpc import Control
 from server.dispatcher import Dispatcher
 from server.robots_factory import PodmanRobotFactory
 
@@ -51,6 +54,16 @@ class GotoIn(BaseModel):
     node: str
 
 
+class ControlIn(BaseModel):
+    manual: bool | None = None  # mode switch when set
+    move: int | None = Field(None, ge=-1, le=1)  # WASD linear direction
+    turn: float | None = Field(None, ge=-45.0, le=45.0)  # deg step (5 from the UI)
+
+
+class MapIn(BaseModel):
+    name: str
+
+
 def _generate_name(d: Dispatcher) -> str:
     taken = set(d.serials())
     while True:
@@ -61,6 +74,32 @@ def _generate_name(d: Dispatcher) -> str:
 
 @router.get("/map")
 def get_map():
+    return Dispatcher(MAP.name, map_graph=MAP).map.model_dump()
+
+
+@router.get("/maps")
+def get_maps():
+    return sorted(p.stem for p in Path("map").glob("*.json"))
+
+
+@router.post("/map")
+def post_map(body: MapIn):
+    """Soft reload: sweep every robot pod, drop every memoized dispatcher
+    (journal, queue and fleet die with them), rebind MAP. The fresh
+    dispatcher realizes itself lazily on the next request."""
+    global MAP
+    if (not re.fullmatch(r"[A-Za-z0-9_-]+", body.name)
+            or not Path(f"map/{body.name}.json").is_file()):
+        raise HTTPException(422, f"unknown map {body.name!r}")
+    d = Dispatcher(MAP.name, map_graph=MAP)
+    try:
+        d._client.disconnect()
+        d._client.loop_stop()  # the old shared client dies with its dispatcher
+    except Exception:  # noqa: BLE001 - a dead client must not block the switch
+        pass
+    PodmanRobotFactory.cleanup()
+    Dispatcher._instances = {}
+    MAP = MapGraph.load(f"map/{body.name}.json")
     return Dispatcher(MAP.name, map_graph=MAP).map.model_dump()
 
 
@@ -183,3 +222,24 @@ def post_cancel(serial: str):
     if not Dispatcher(MAP.name, map_graph=MAP).cancel_robot(serial):
         raise HTTPException(404, "robot has no active program")
     return {"cancelled": serial}
+
+
+@router.post("/robots/{serial}/control")
+def post_control(serial: str, body: ControlIn):
+    """WASD teleoperation: {manual} takes (idle robots only — 409 otherwise)
+    or releases the robot; {move}/{turn} are motion setpoints, relayed only
+    while under control."""
+    d = Dispatcher(MAP.name, map_graph=MAP)
+    robot = d.map.robots.get(serial)
+    if robot is None:
+        raise HTTPException(404, "no such robot")
+    if body.manual is not None:
+        try:  # busy (or already controlled: not idle -> 409) keeps its task
+            d.take_control(serial) if body.manual else d.release_control(serial)
+        except ValueError as e:
+            raise HTTPException(409, str(e)) from None
+        return {"manual": body.manual}
+    if not robot.manual:
+        raise HTTPException(409, "robot is not under manual control")
+    robot.publish_control(Control(move=body.move, turn=body.turn))
+    return {"serial": serial}

@@ -34,7 +34,7 @@ class Node(BaseModel):
     id: str
     x: float
     y: float
-    type: Literal["path", "target", "parking"] = "path"
+    type: Literal["path", "target", "parking", "shelf", "recorder"] = "path"
 
 
 class Edge(BaseModel):
@@ -151,6 +151,26 @@ class MapGraph(BaseModel):
 
     def busy_nodes(self, exclude_serial: str | None = None) -> set[str]:
         return set(self.occupancy(exclude_serial))
+
+    def nearest_edge(self, x: float, y: float,
+                     blocked_nodes: set[str] | frozenset[str] = frozenset(),
+                     ) -> tuple[Edge, tuple[float, float], float] | None:
+        """Closest edge (skipping those with every endpoint blocked) and the
+        closest point on it: (edge, (px, py), distance) — the orthogonal
+        anchor an offroad robot rejoins the graph through. None when no
+        edge has a free endpoint."""
+        best: tuple[Edge, tuple[float, float], float] | None = None
+        for e in self.edges:
+            if e.start.id in blocked_nodes and e.end.id in blocked_nodes:
+                continue
+            ax, ay = e.start.x, e.start.y
+            dx, dy = e.end.x - ax, e.end.y - ay
+            t = max(0.0, min(1.0, ((x - ax) * dx + (y - ay) * dy) / (dx * dx + dy * dy)))
+            px, py = ax + t * dx, ay + t * dy
+            dist = math.hypot(px - x, py - y)
+            if best is None or dist < best[2]:
+                best = (e, (px, py), dist)
+        return best
 
     # --- search ---------------------------------------------------------------
     def _adjacency(self) -> dict[str, list[tuple[str, Edge]]]:

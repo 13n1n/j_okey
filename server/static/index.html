@@ -84,6 +84,7 @@
 
         .btn:hover { background: #333; }
         .btn.active { background: #333; color: #fff; border-color: #555; }
+        .btn:disabled { color: #555; cursor: not-allowed; }
 
         .fleet-header {
             display: flex;
@@ -101,6 +102,18 @@
         }
 
         .fleet-controls .btn { flex: 1; text-align: center; margin-bottom: 0; }
+
+        .map-select {
+            width: 100%;
+            background: #2a2a2a;
+            color: #ccc;
+            border: 1px solid #444;
+            border-radius: 4px;
+            padding: 6px 10px;
+            cursor: pointer;
+            font-size: 11px;
+            margin-bottom: 15px;
+        }
 
         table {
             width: 100%;
@@ -216,6 +229,8 @@
             <button class="btn" id="spawn-event-btn">spawn event</button>
             <button class="btn" id="pause-events-btn">pause events</button>
         </div>
+
+        <select id="map-select" class="map-select" title="switch map (soft reload: robots swept, page reloaded)"></select>
 
         <table>
             <thead>
@@ -483,9 +498,32 @@
                 state.map.edges = state.map.edges.map(e => [e.start.id, e.end.id]);
                 state.nodesById = new Map(state.map.nodes.map(n => [n.id, n]));
                 this.renderer.calculateLayout();
+                await this.setupMapSelect();
                 await this.poll();
                 setInterval(() => this.poll().catch(() => {}), 33);   // canvas data ~30 Hz
                 setInterval(() => this.pollStats().catch(() => {}), 1000);
+            }
+
+            async setupMapSelect() {
+                const select = document.getElementById('map-select');
+                for (const name of await Backend.get('/api/maps')) {
+                    const opt = document.createElement('option');
+                    opt.value = opt.textContent = name;
+                    select.appendChild(opt);
+                }
+                select.value = state.map.name;
+                select.addEventListener('change', async () => {
+                    const name = select.value;
+                    select.blur();  // a focused select would eat the WASD keys
+                    if (name === state.map.name) return;
+                    try {
+                        await Backend.post('/api/map', { name });  // soft reload
+                        window.location.reload();  // server swapped the world: follow
+                    } catch (err) {
+                        console.error(err);
+                        select.value = state.map.name;
+                    }
+                });
             }
 
             async poll() {
@@ -544,6 +582,12 @@
                     Backend.post('/api/robots').catch(console.error));
                 document.getElementById('map-view-btn').addEventListener('click', () => this.setView('map'));
                 document.getElementById('stats-view-btn').addEventListener('click', () => this.setView('stats'));
+                this.keys = new Set();  // linear keys held (KeyW / KeyS)
+                this.turnKey = null;    // turning key held (KeyA / KeyD), if any
+                this.turnTimer = null;  // its 90 deg/s stepping interval
+                window.addEventListener('keydown', (e) => this.onKey(e, true));
+                window.addEventListener('keyup', (e) => this.onKey(e, false));
+                window.addEventListener('blur', () => this.clearKeys());
                 this.renderer.canvas.addEventListener('click', (e) => {
                     const rect = this.renderer.canvas.getBoundingClientRect();
                     const x = e.clientX - rect.left, y = e.clientY - rect.top;
@@ -565,9 +609,64 @@
             }
 
             select(serial) {
+                if (serial !== state.selected) this.clearKeys();  // stop the old robot
                 state.selected = serial;
                 this.updateTable();
                 this.updateInspector();
+            }
+
+            // --- WASD teleoperation (only while the selection is controlled) ---
+            controlling() {
+                const r = state.robots.find(x => x.serial === state.selected);
+                return !!r && r.status === 'control';
+            }
+
+            sendControl(body) {
+                if (this.controlling())
+                    Backend.post(`/api/robots/${encodeURIComponent(state.selected)}/control`,
+                        body).catch(() => {});
+            }
+
+            onKey(e, down) {
+                if (/^(SELECT|INPUT|TEXTAREA)$/.test(e.target.tagName)) return;
+                if (!this.controlling()) { this.clearKeys(); return; }
+                const step = 5, period = 1000 * step / 90;  // 90 deg/s in 5 deg steps
+                switch (e.code) {
+                    case 'KeyW': case 'KeyS': {
+                        const dir = e.code === 'KeyW' ? 1 : -1;
+                        const other = e.code === 'KeyW' ? 'KeyS' : 'KeyW';
+                        if (down) {
+                            if (this.keys.has(e.code)) return;  // auto-repeat: skip
+                            this.keys.add(e.code);
+                            this.sendControl({ move: dir });
+                        } else {  // a still-held opposite key takes over
+                            this.sendControl({ move: this.keys.has(other) ? -dir : 0 });
+                            this.keys.delete(e.code);
+                        }
+                        break;
+                    }
+                    case 'KeyA': case 'KeyD': {
+                        if (down) {
+                            if (this.turnKey) return;  // already stepping
+                            this.turnKey = e.code;
+                            const deg = e.code === 'KeyA' ? step : -step;  // +deg = left
+                            const turn = () => this.sendControl({ turn: deg });
+                            turn();  // even a tap is at least one 5 deg step
+                            this.turnTimer = setInterval(turn, period);
+                        } else if (e.code === this.turnKey) {
+                            clearInterval(this.turnTimer);
+                            this.turnTimer = this.turnKey = null;
+                        }
+                        break;
+                    }
+                }
+            }
+
+            clearKeys() {  // focus/selection lost: park whatever was held
+                if (this.keys.size) this.sendControl({ move: 0 });
+                this.keys.clear();
+                clearInterval(this.turnTimer);
+                this.turnTimer = this.turnKey = null;
             }
 
             updateInspector() {
@@ -602,6 +701,27 @@
                         <span class="inspector-value">${r.programId}</span>
                     </div>
                 `;
+                const controlling = r.status === 'control';
+                if (controlling) {
+                    const hint = document.createElement('div');
+                    hint.style.cssText = 'color:#666;margin-top:10px;';
+                    hint.textContent = 'W/S drive, A/D turn';
+                    this.inspectorContent.appendChild(hint);
+                }
+                const ctl = document.createElement('button');
+                ctl.className = 'btn';
+                ctl.textContent = controlling ? 'Release Control' : 'Take Control';
+                // teleoperation is idle-robots-only: busy ones 409 at the API
+                ctl.disabled = !controlling && r.status !== 'idle';
+                ctl.title = ctl.disabled ? 'robot must be idle' : '';
+                ctl.style.cssText = 'text-align:center;margin-top:10px;';
+                ctl.addEventListener('click', () => {
+                    Backend.post(`/api/robots/${encodeURIComponent(r.serial)}/control`,
+                        { manual: !controlling }).catch(() => {});
+                    this.poll().catch(() => {});
+                });
+                this.inspectorContent.appendChild(ctl);
+
                 const btn = document.createElement('button');
                 btn.className = 'btn';
                 btn.textContent = 'remove robot';

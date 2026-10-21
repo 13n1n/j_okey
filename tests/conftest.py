@@ -20,6 +20,9 @@ def _no_broker(monkeypatch):
     monkeypatch.setattr("server.dispatcher.connect_broker", lambda *a, **k: Mock())
 
 
+WIRE_CONTROLS: dict[str, list[dict]] = {}  # serial -> Control wire dicts published
+
+
 class FakeRobotFactory:
     """Stands in for PodmanRobotFactory: no containers, no broker."""
 
@@ -47,6 +50,7 @@ class FakeRobotFactory:
     @classmethod
     def cleanup(cls) -> None:
         cls.cleaned = True
+        cls.spawned = {}  # the label sweep takes every pod with it
 
     @classmethod
     def stats(cls) -> list[dict]:
@@ -65,6 +69,7 @@ def install_fake_robots(mp):
     Dispatcher._instances = {}  # fresh memoized singleton per app
     FakeRobotFactory.spawned = {}
     FakeRobotFactory.cleaned = False
+    WIRE_CONTROLS.clear()
     mp.setattr(api_mod, "MAP", MapGraph.load("map/normal.json"))
     mp.setattr("server.dispatcher.connect_broker", lambda *a, **k: Mock())
 
@@ -76,7 +81,11 @@ def install_fake_robots(mp):
                 update={"program_id": program.program_id, "gated": False,
                         "part_index": 0}))
 
+    def record_control(self, control):
+        WIRE_CONTROLS.setdefault(self.serial, []).append(control.wire())
+
     mp.setattr(MqttTransport, "publish_program", echo)
+    mp.setattr(MqttTransport, "publish_control", record_control)
     mp.setattr(api_mod, "PodmanRobotFactory", FakeRobotFactory)
     return main_mod.create_app()
 
