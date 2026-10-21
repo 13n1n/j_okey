@@ -22,6 +22,26 @@ def test_state_fleet_starts_empty(client):
     assert client.get("/api/state").json()["robots"] == []
 
 
+def test_stats_lists_pods(client):
+    client.post("/api/robots")
+    rows = client.get("/api/stats").json()
+    assert len(rows) == 1
+    assert rows[0]["running"] is True
+    assert rows[0]["cpuFreePct"] == 97.0
+    assert rows[0]["uptime"].endswith("s")
+
+
+def test_shutdown_runs_graceful_cleanup():
+    from _pytest.monkeypatch import MonkeyPatch
+    from fastapi.testclient import TestClient
+
+    from tests.conftest import FakeRobotFactory, install_fake_robots
+    with MonkeyPatch.context() as mp:
+        with TestClient(install_fake_robots(mp)):  # lifespan shutdown on exit
+            pass
+        assert FakeRobotFactory.cleaned
+
+
 def test_add_robot_appear_and_remove(client):
     r = client.post("/api/robots")
     assert r.status_code == 201

@@ -48,6 +48,12 @@ def run(rig, seconds):
         agent.tick(TICK)
 
 
+def test_state_emission_at_least_15hz(rig):
+    world, agent, states = rig
+    run(rig, 2.0)
+    assert len(states) >= 30  # telemetry requirement: >= 15 states / second
+
+
 def test_drives_route_and_finishes(rig):
     world, agent, states = rig
     agent.receive_program("rob", program_to(["n22", "n23", "n24"]))

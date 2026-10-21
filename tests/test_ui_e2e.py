@@ -66,6 +66,17 @@ def test_ui_full_pipeline(base_url):
         }""")
         assert orange > 50
 
+        # statistics page: switches the main area to the pod table, and back
+        page.click("#stats-view-btn")
+        page.wait_for_function(
+            "() => document.querySelectorAll('#stats-tbody tr').length === 1", timeout=10000)
+        assert "cpu free" in page.inner_text("#stats-view")
+        assert page.evaluate(
+            "() => document.getElementById('map-canvas').style.display === 'none'")
+        page.click("#map-view-btn")
+        assert page.evaluate(
+            "() => document.getElementById('map-canvas').style.display === 'block'")
+
         # selection works
         page.click("#fleet-tbody tr:first-child td")
         assert "name:" in page.inner_text("#inspector-content")

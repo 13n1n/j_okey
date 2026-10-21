@@ -20,7 +20,10 @@ xdg-open http://localhost:8501         # then press "Add robot"
 Each robot = one container, labelled `j_okey=1`, started by the server
 itself through the mounted podman socket (`robot_sim/node.py` +
 `robot_sim/runtime.py`, MQTT client embedded in-process). No sidecars.
-Teardown: `podman compose down --remove-orphans && podman rm -f $(podman ps -aq --filter label=j_okey=1)`.
+Teardown: just `podman compose down --remove-orphans` — on any closing
+signal (SIGINT/SIGTERM) the server removes every robot pod it spawned
+(label sweep via the podman socket). Manual fallback:
+`podman rm -f $(podman ps -aq --filter label=j_okey=1)`.
 
 Tests (no broker, no ROS, no podman needed — out-of-scope interfaces are
 mocked: fake broker client, echoed program acceptance, fake factory):
@@ -47,7 +50,7 @@ lib/                     shared domain (pure python + pydantic, no FastAPI) —
 │                        infinite accel), 160 deg/s pivot, inelastic
 │                        infinite-mass border walls (slide, never bounce)
 └── agent.py             RobotAgent: Program executor + drive policy,
-                         wait/grab/drop are timed dwells, 5 Hz State emission
+                          wait/grab/drop are timed dwells, 15 Hz State emission
 server/
 ├── dispatcher.py        the dispatcher, part of the web server:
 │                        metaclass=PyMemoizedSafe singleton (lib/singleton.py,
@@ -67,19 +70,29 @@ server/
 │                        robot — record + wire mixin, `status` property,
 │                        remaining_route(); registered/unregistered by the
 │                        Dispatcher (register/remove_robot)
-├── main.py              app factory (static UI); no lifespan, no app.state —
-│                        the dispatcher singleton realizes itself lazily
+├── main.py              app factory (static UI) + lifespan: on any closing
+│                        signal (SIGINT/SIGTERM -> uvicorn) the spawned pods
+│                        are removed before the server exits (graceful exit);
+│                        no app.state — the dispatcher singleton realizes
+│                        itself lazily
 ├── api.py               REST routes (thin): module MAP singleton + memoized
 │                        dispatcher dependency
-├── robots_factory.py    PodmanRobotFactory: one labelled container per robot,
-│                        started through the podman socket; destroy -> rm -f
-└── static/index.html    one-shot UI: example.html replica, AJAX 250 ms,
-                         orange route lines, orange action nodes, robots
-                         drawn at their last reported pose (no interpolation)
+├── robots_factory.py    PodmanRobotFactory: one labelled container per robot
+│                        (capped: 1 CPU, 128 MB RAM), started through the
+│                        podman socket; destroy -> rm -f; stats() -> pod
+│                        statistics page data; cleanup() -> graceful-exit
+│                        label sweep (containers + emptied pods, running
+│                        pods — the server's own — spared)
+└── static/index.html    one-shot UI: example.html replica, AJAX 33 ms
+                          (DOM refreshed ~4 Hz), orange route lines, orange
+                          action nodes, robots drawn at their last reported
+                          pose (no interpolation), "stats" page: per-pod
+                          table (CPU/RAM free, uptime green / downtime
+                          orange) replacing the map area
 robot_sim/
 ├── runtime.py           ROS-free runtime: shared world+agent + embedded MQTT
 │                        + restart checkpoint (pose/rotation/program progress,
-│                        5 Hz, container-local — a restarted container resumes
+│                        15 Hz, container-local — a restarted container resumes
 │                        its task or idles from the last pose)
 └── node.py              rclpy shell (params, ~/pose, ~/status topics)
 deploy: Containerfile (dispatch | robot build targets), compose.yaml,
@@ -96,6 +109,7 @@ without a state counts as `offline` again.
 |---|---|
 | `GET /api/map` | warehouse graph (nodes, edges, bounds) |
 | `GET /api/state` | fleet snapshot: robots, routes, action nodes, queue count |
+| `GET /api/stats` | per-pod statistics: cpuFreePct, ramFreePct, uptime (down when not running) |
 | `GET /api/queue` | queued tasks in dispatch order |
 | `POST /api/tasks` | submit `{node, action?, duration?, priority?, ref?}` — `ref` = predecessor task ids, all `done` before this one routes (failed/cancelled inherited from them) |
 | `DELETE /api/queue/{id}` | drop a queued task |

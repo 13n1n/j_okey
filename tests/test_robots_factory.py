@@ -1,4 +1,6 @@
 """Factory tests: the podman command line (mocked subprocess)."""
+import json
+import time
 import uuid
 
 import pytest
@@ -69,3 +71,67 @@ def test_destroy_removes_container_and_record(calls):
     factory.destroy("rob")
     assert calls[-1][-3:] == ["rm", "-f", "rob"]
     assert d.serials() == []
+
+
+def _patch_podman_json(monkeypatch, ps="[]", pod="[]", stats="[]"):
+    """subprocess.run fake serving canned JSON per command kind (ps / pod /
+    stats), recording commands."""
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd)
+        out = pod if "pod" in cmd else stats if "stats" in cmd else ps
+        return type("R", (), {"returncode": 0, "stdout": out, "stderr": ""})()
+
+    monkeypatch.setattr("server.robots_factory.subprocess.run", fake_run)
+    return calls
+
+
+def test_cleanup_removes_pods_but_spares_running_ones(monkeypatch):
+    """Graceful exit: labelled containers go, infra stays (dies with its
+    pod). An infra-only pod still reports Running, so it is judged by its
+    container count; the server's own pod (server + infra = 2) survives."""
+    calls = _patch_podman_json(monkeypatch,
+        ps=json.dumps([{"Id": "aaa", "Names": ["rob-1"], "IsInfra": False},
+                       {"Id": "bbb", "Names": ["x-infra"], "IsInfra": True}]),
+        pod=json.dumps([
+            {"Name": "rob-pod", "Status": "Running", "Containers": ["bbb"]},
+            {"Name": "stopped-pod", "Status": "Exited", "Containers": ["i1", "i2"]},
+            {"Name": "j_okey-dispatch", "Status": "Running",
+             "Containers": ["srv", "i3"]}]))
+    PodmanRobotFactory.cleanup()
+    assert ["podman", "rm", "-f", "--ignore", "aaa"] in calls
+    assert ["podman", "pod", "rm", "-f", "--ignore", "rob-pod", "stopped-pod"] in calls
+    assert not any("j_okey-dispatch" in c for c in calls)
+
+
+def test_cleanup_noop_without_pods(monkeypatch):
+    calls = _patch_podman_json(monkeypatch)
+    PodmanRobotFactory.cleanup()
+    assert calls == [["podman", "ps", "-a", "--filter", "label=j_okey=1",
+                      "--format", "json"],
+                     ["podman", "pod", "ps", "--filter", "label=j_okey=1",
+                      "--format", "json"]]
+
+
+def test_stats_reports_free_cpu_ram_and_uptime(monkeypatch):
+    now = time.time()
+    calls = _patch_podman_json(monkeypatch,
+        ps=json.dumps([  # running robot, exited robot, pod infra container
+            {"Id": "a1", "Names": ["rob"], "IsInfra": False, "State": "running",
+             "StartedAt": now - 3665, "ExitedAt": -62135596800},
+            {"Id": "b2", "Names": ["dead"], "IsInfra": False, "State": "exited",
+             "StartedAt": now - 7200, "ExitedAt": now - 90},
+            {"Id": "c3", "Names": ["x-infra"], "IsInfra": True, "State": "running"},
+        ]),
+        stats=json.dumps([{"name": "rob", "cpu_percent": "12.5%",
+                           "mem_percent": "62.5%"}]))
+    rows = {r["pod"]: r for r in PodmanRobotFactory.stats()}
+    rob = rows["rob"]
+    assert (rob["cpuFreePct"], rob["ramFreePct"], rob["running"]) == (87.5, 37.5, True)
+    assert rob["uptime"].startswith("1h 01m")
+    assert rows["dead"]["running"] is False
+    assert rows["dead"]["cpuFreePct"] is None  # no stats for a down pod
+    assert rows["dead"]["uptime"].startswith("0h 01m")  # downtime since exit
+    stats_cmd = next(c for c in calls if "stats" in c)
+    assert "rob" in stats_cmd and "dead" not in stats_cmd  # only running pods

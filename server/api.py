@@ -61,6 +61,11 @@ def get_state():
     return Dispatcher(MAP.name, map_graph=MAP).snapshot()
 
 
+@router.get("/stats")
+def get_stats():
+    return PodmanRobotFactory.stats()
+
+
 @router.get("/queue")
 def get_queue():
     return [t.model_dump(mode="json")

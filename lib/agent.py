@@ -2,7 +2,7 @@
 
 Consumes a Program (flat parts: rotate / move / wait / grab / drop), steers
 its physical Body via motion setpoints only (the world owns motion, walls
-and the 160 deg/s pivot), and emits State at 5 Hz. grab and drop are timed
+and the 160 deg/s pivot), and emits State at 15 Hz. grab and drop are timed
 dwells. Works identically inside the local sim and the ROS2 node.
 """
 import math
@@ -15,7 +15,7 @@ from lib.world import Body, angle_diff
 SPEED = 1.5  # m/s, constant, forward only
 ALIGNED = math.radians(2.0)  # heading tolerance: rotate part considered done
 REACH = 0.15  # m: move part target considered reached
-STATE_PERIOD = 0.2  # s: state emission rate
+STATE_PERIOD = 1.0 / 15.0  # s: state emission rate (>= 15 Hz telemetry)
 GRIND_LIMIT = 0.5  # s of pushing into a wall before flagging an error
 
 IDLE = "idle"

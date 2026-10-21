@@ -3,7 +3,7 @@
 ROS-free so it is unit-testable anywhere; robot_sim/node.py is the thin
 rclpy shell around this. One process, one container: VDA5050 orders arrive
 on uagv/<serial>/order, states leave on uagv/<serial>/state. Pose and
-program progress are checkpointed (5 Hz) so a container restart resumes
+program progress are checkpointed (15 Hz) so a container restart resumes
 mid-task from the last position and rotation.
 """
 import json

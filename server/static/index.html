@@ -162,18 +162,47 @@
             text-align: center;
             margin-top: 20px;
         }
+
+        /* Statistics page (replaces the map area) */
+        .stats-view {
+            position: absolute;
+            inset: 0;
+            overflow: auto;
+            padding: 40px;
+        }
+
+        .stats-view table { font-size: 13px; }
+
+        .stats-view td { padding: 10px 0; cursor: default; }
+
+        .up   { color: #86efac; }  /* light green: uptime */
+        .down { color: #fdba74; }  /* light orange: downtime */
     </style>
 </head>
 <body>
 
     <!-- Left Sidebar -->
     <aside class="sidebar left">
-        <button class="btn active">map</button>
+        <button class="btn active" id="map-view-btn">map</button>
+        <button class="btn" id="stats-view-btn">stats</button>
     </aside>
 
     <!-- Main Map Area -->
     <main class="main-content">
         <canvas id="map-canvas"></canvas>
+        <div id="stats-view" class="stats-view" hidden>
+            <table>
+                <thead>
+                    <tr>
+                        <th>pod</th>
+                        <th>cpu free</th>
+                        <th>ram free</th>
+                        <th>uptime</th>
+                    </tr>
+                </thead>
+                <tbody id="stats-tbody"></tbody>
+            </table>
+        </div>
     </main>
 
     <!-- Right Sidebar -->
@@ -228,6 +257,7 @@
             queuedTasks: 0,
             autoEvents: false,
             selected: null,       // serial
+            view: 'map',          // 'map' | 'stats'
         };
 
         /**
@@ -354,8 +384,8 @@
                     if (node.type !== 'path') {
                         this.ctx.fillStyle = '#888';
                         this.ctx.font = '12px Consolas, monospace';
-                        this.ctx.textAlign = 'center';
-                        this.ctx.fillText(node.id, px, py - 25);
+                        this.ctx.textAlign = 'left';
+                        this.ctx.fillText(node.id, px + 10, py + 24);
                     }
                 }
             }
@@ -432,6 +462,9 @@
                 this.renderer = renderer;
                 this.tbody = document.getElementById('fleet-tbody');
                 this.inspectorContent = document.getElementById('inspector-content');
+                this.statsTbody = document.getElementById('stats-tbody');
+                this.statsBusy = false;
+                this.pollCount = 0;
                 this.setupEvents();
                 this.loop = this.loop.bind(this);
                 requestAnimationFrame(this.loop);
@@ -443,12 +476,14 @@
                 state.nodesById = new Map(state.map.nodes.map(n => [n.id, n]));
                 this.renderer.calculateLayout();
                 await this.poll();
-                setInterval(() => this.poll().catch(() => {}), 250);
+                setInterval(() => this.poll().catch(() => {}), 33);   // canvas data ~30 Hz
+                setInterval(() => this.pollStats().catch(() => {}), 1000);
             }
 
             async poll() {
                 const snap = await Backend.get('/api/state');
                 state.robots = snap.robots;
+                if (this.pollCount++ % 8 !== 0) return;  // DOM stays ~4 Hz: cheap, clickable
                 state.queuedTasks = snap.queuedTasks;
                 state.autoEvents = snap.autoEvents;
                 document.getElementById('queued-count').textContent = snap.queuedTasks;
@@ -456,6 +491,37 @@
                     .classList.toggle('active', snap.autoEvents);
                 this.updateTable();
                 this.updateInspector();
+            }
+
+            async pollStats() {
+                if (state.view !== 'stats' || this.statsBusy) return;
+                this.statsBusy = true;  // podman stats takes ~1 s: never overlap
+                try {
+                    const pods = await Backend.get('/api/stats');
+                    this.statsTbody.innerHTML = pods.length ? '' :
+                        '<tr><td colspan="4" style="color:#555;font-style:italic;">no pods</td></tr>';
+                    for (const p of pods) {
+                        const tr = document.createElement('tr');
+                        tr.innerHTML = `
+                            <td>${p.pod}</td>
+                            <td>${p.cpuFreePct === null ? '—' : p.cpuFreePct + '%'}</td>
+                            <td>${p.ramFreePct === null ? '—' : p.ramFreePct + '%'}</td>
+                            <td class="${p.running ? 'up' : 'down'}">${p.running ? 'up ' : 'down '}${p.uptime}</td>
+                        `;
+                        this.statsTbody.appendChild(tr);
+                    }
+                } finally {
+                    this.statsBusy = false;
+                }
+            }
+
+            setView(view) {  // 'map' | 'stats': switch the main area entirely
+                state.view = view;
+                document.getElementById('map-view-btn').classList.toggle('active', view === 'map');
+                document.getElementById('stats-view-btn').classList.toggle('active', view === 'stats');
+                document.getElementById('stats-view').hidden = view !== 'stats';
+                this.renderer.canvas.style.display = view === 'stats' ? 'none' : 'block';
+                if (view === 'stats') this.pollStats().catch(() => {});
             }
 
             setupEvents() {
@@ -468,6 +534,8 @@
                 });
                 document.getElementById('add-robot-btn').addEventListener('click', () =>
                     Backend.post('/api/robots').catch(console.error));
+                document.getElementById('map-view-btn').addEventListener('click', () => this.setView('map'));
+                document.getElementById('stats-view-btn').addEventListener('click', () => this.setView('stats'));
                 this.renderer.canvas.addEventListener('click', (e) => {
                     const rect = this.renderer.canvas.getBoundingClientRect();
                     const hit = this.renderer.getRobotAt(e.clientX - rect.left, e.clientY - rect.top);

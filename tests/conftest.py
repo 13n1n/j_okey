@@ -3,6 +3,7 @@ for server tests: the broker client is a Mock, the factory is a fake, and
 MqttTransport.publish_program is patched to echo program acceptance the
 way a real robot would over the wire.
 """
+import time
 import uuid
 from unittest.mock import Mock
 
@@ -22,6 +23,9 @@ def _no_broker(monkeypatch):
 class FakeRobotFactory:
     """Stands in for PodmanRobotFactory: no containers, no broker."""
 
+    spawned: dict[str, float] = {}  # serial -> creation time (class: fakes are per-request)
+    cleaned = False
+
     def __init__(self, dispatcher, map_graph, map_name: str = "normal",
                  mqtt_host: str = "mosquitto") -> None:
         self.dispatcher = dispatcher
@@ -34,9 +38,22 @@ class FakeRobotFactory:
         self.dispatcher._on_state(serial, State(
             serial_number=serial, last_node_id=node_id,
             agv_position=AgvPosition(x=node.x, y=node.y, theta=0.0)))
+        FakeRobotFactory.spawned[serial] = time.monotonic()
 
     def destroy(self, serial: str) -> None:
         self.dispatcher.remove_robot(serial)
+        FakeRobotFactory.spawned.pop(serial, None)
+
+    @classmethod
+    def cleanup(cls) -> None:
+        cls.cleaned = True
+
+    @classmethod
+    def stats(cls) -> list[dict]:
+        now = time.monotonic()
+        return [{"pod": s, "cpuFreePct": 97.0, "ramFreePct": 64.0,
+                 "running": True, "uptime": f"{int(now - t)}s"}
+                for s, t in sorted(cls.spawned.items())]
 
 
 def install_fake_robots(mp):
@@ -46,6 +63,8 @@ def install_fake_robots(mp):
     from server.dispatcher import Dispatcher
 
     Dispatcher._instances = {}  # fresh memoized singleton per app
+    FakeRobotFactory.spawned = {}
+    FakeRobotFactory.cleaned = False
     mp.setattr(api_mod, "MAP", MapGraph.load("map/normal.json"))
     mp.setattr("server.dispatcher.connect_broker", lambda *a, **k: Mock())
 
