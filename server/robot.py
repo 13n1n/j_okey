@@ -27,7 +27,9 @@ class RobotRecord:
         return (time.monotonic() - self.updated) < CONNECTED_TIMEOUT
 
     def idle(self) -> bool:
-        return self.connected() and not self.state.program_id
+        # task_id set = program in flight, acceptance not yet back: not idle,
+        # or the next _assign() call overwrites the pending task
+        return self.connected() and self.task_id is None and not self.state.program_id
 
 
 class Robot(MqttTransport, RobotRecord):

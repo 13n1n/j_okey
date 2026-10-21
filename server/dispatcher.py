@@ -105,11 +105,12 @@ class Dispatcher(metaclass=PyMemoized):
         return task
 
     def spawn_random_event(self) -> Task:
-        goal = self._rng.choice(self.map.nodes)
-        action = self._rng.choice([None, *ACTIONS])
-        duration = round(self._rng.uniform(1.0, 3.0), 1)
-        return self.submit_task(goal.id, priority=self._rng.randint(0, 3),
-                                action=action, duration=duration)
+        return self.submit_task(
+            self._rng.choice(self.map.nodes).id,
+            priority=self._rng.randint(0, 3),
+            action="wait",
+            duration=round(self._rng.uniform(1.0, 3.0), 1),
+        )
 
     def _next_task(self) -> Task | None:
         """Pop the highest-priority queued task, skipping lazily-removed ones."""

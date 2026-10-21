@@ -36,7 +36,8 @@ def test_spawn_event_assigns(client):
     snap = client.get("/api/state").json()
     robot = next(x for x in snap["robots"] if x["programId"] != "-")
     assert robot["status"] == "moving"
-    assert len(robot["route"]) >= 2  # orange route is visible
+    # [own node] when the random goal happened to be the robot's node (1/31)
+    assert robot["route"]
 
 
 def test_task_submit_queue_delete(client):

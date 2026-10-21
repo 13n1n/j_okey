@@ -153,6 +153,20 @@ def test_completion_finishes_task_and_frees_robot():
     assert t2.status == "active"  # r1 idle again -> reassigned
 
 
+def test_no_reassignment_before_acceptance():
+    d = make_dispatcher()
+    add_robot(d, "r1", "n22")
+    t1 = d.submit_task("n00")
+    t2 = d.submit_task("n01")  # t1's acceptance still in flight
+    assert t1.status == "active" and t2.status == "queued"
+    assert d.map.robots["r1"].task_id == t1.id  # t1 not overwritten, not leaked
+    report(d, "r1", program_id="")  # stale idle blip (pre-acceptance) must not steal t2
+    assert t2.status == "queued" and d.map.robots["r1"].task_id == t1.id
+    report(d, "r1", program_id=t1.id)  # acceptance
+    report(d, "r1", program_id="", node_id="n00")  # real completion -> t2 chains to r1
+    assert t1.status == "done" and t2.status == "active"
+
+
 def test_priority_pick_first():
     d = make_dispatcher()
     low = d.submit_task("n00", priority=0)
