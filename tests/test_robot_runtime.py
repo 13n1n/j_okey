@@ -35,9 +35,10 @@ class FakeMqtt:
 
 
 @pytest.fixture
-def rig():
+def rig(tmp_path):
     client = FakeMqtt()
-    rt = RobotRuntime("rob-1", MAP, init_x=2.5, init_y=2.5, client=client)
+    rt = RobotRuntime("rob-1", MAP, init_x=2.5, init_y=2.5, client=client,
+                      state_file=tmp_path / "state.json")
     return rt, client
 
 
@@ -78,3 +79,40 @@ def test_status_json_shape(rig):
 def test_real_paho_client_constructible():
     rt = RobotRuntime("rob-2", MAP, 1.0, 1.0)  # creates real paho client, no connect
     assert rt._client is not None
+
+
+def test_restart_resumes_program_from_last_pose(tmp_path):
+    state_file = tmp_path / "s.json"
+    rt_client = FakeMqtt()
+    rt = RobotRuntime("rob-1", MAP, 2.5, 2.5, client=rt_client, state_file=state_file)
+    rt.on_wire_program(Program(program_id="t9", serial_number="rob-1", parts=[
+        Part(op="rotate", deg=90),          # n22 -> n12 is north: pivot first
+        Part(op="move", meters=1.0, node="n12"),
+        Part(op="grab", seconds=0.5),
+    ]).model_dump_json(by_alias=True, exclude_none=True))
+    for _ in range(int(0.3 / TICK)):  # stop mid-pivot
+        rt.tick(TICK)
+    last = [json.loads(p) for t, p in rt_client.published
+            if t == "uagv/rob-1/state"][-1]  # checkpoint = last emitted state
+    assert last["programId"] == "t9"
+
+    rt2 = RobotRuntime("rob-1", MAP, 9.9, 9.9, client=FakeMqtt(),  # init pose ignored
+                       state_file=state_file)
+    resumed = json.loads(rt2.status_json())
+    assert resumed["programId"] == "t9"  # same task
+    assert resumed["agvPosition"] == last["agvPosition"]  # exact pose + rotation
+    assert resumed["partIndex"] == last["partIndex"]
+    for _ in range(int(10 / TICK)):
+        rt2.tick(TICK)
+    done = json.loads(rt2.status_json())
+    assert done["programId"] == "" and done["lastNodeId"] == "n12"  # finished the job
+
+
+def test_restart_resumes_idle_at_last_pose(tmp_path):
+    state_file = tmp_path / "s.json"
+    rt = RobotRuntime("rob-1", MAP, 2.5, 2.5, client=FakeMqtt(), state_file=state_file)
+    rt.tick(TICK)  # idle tick still checkpoints the pose
+    rt2 = RobotRuntime("rob-1", MAP, 9.9, 9.9, client=FakeMqtt(), state_file=state_file)
+    s = json.loads(rt2.status_json())
+    assert s["programId"] == ""
+    assert (s["agvPosition"]["x"], s["agvPosition"]["y"]) == (2.5, 2.5)

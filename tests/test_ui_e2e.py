@@ -1,7 +1,7 @@
 """Browser-level check of the full pipeline UI (canvas, AJAX, buttons).
 Robots are the conftest fakes; the out-of-scope container/MQTT layer is
-replaced, the server itself is real (uvicorn in a thread)."""
-import uuid
+mocked, the server itself is real (uvicorn in a thread)."""
+import threading
 
 import pytest
 
@@ -13,13 +13,11 @@ from tests.conftest import install_fake_robots  # noqa: E402
 
 @pytest.fixture(scope="module")
 def base_url():
-    import threading
-
     import uvicorn
     from _pytest.monkeypatch import MonkeyPatch
 
     with MonkeyPatch.context() as mp:
-        app = install_fake_robots(mp, f"e2e-{uuid.uuid4().hex[:6]}")
+        app = install_fake_robots(mp)
         config = uvicorn.Config(app, host="127.0.0.1", port=0, log_level="warning")
         server = uvicorn.Server(config)
         thread = threading.Thread(target=server.run, daemon=True)

@@ -1,17 +1,18 @@
 """Factory tests: the podman command line (mocked subprocess)."""
+import uuid
+
 import pytest
 
 from lib.models import MapGraph
 from server.dispatcher import Dispatcher
 from server.robots_factory import PodmanRobotFactory
-from server.transport import MemoryTransport
 
 MAP = MapGraph.load("map/normal.json")
 
 
 def make_dispatcher() -> Dispatcher:
-    import uuid
-    return Dispatcher(f"fac-{uuid.uuid4().hex[:6]}", MAP, MemoryTransport())
+    return Dispatcher(f"fac-{uuid.uuid4().hex[:6]}",
+                      map_graph=MapGraph.load("map/normal.json"))
 
 
 @pytest.fixture

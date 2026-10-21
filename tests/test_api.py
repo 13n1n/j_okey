@@ -1,3 +1,7 @@
+from lib.rpc import AgvPosition, State
+from server.api import dispatcher
+
+
 def test_index_served(client):
     r = client.get("/")
     assert r.status_code == 200
@@ -59,7 +63,7 @@ def test_auto_events_toggle(client):
     client.post("/api/events/auto", json={"enabled": False})
 
 
-def test_cancel_program(client, app):
+def test_cancel_program(client):
     client.post("/api/robots")
     client.post("/api/tasks", json={"node": "n00"})
     snap = client.get("/api/state").json()
@@ -70,12 +74,16 @@ def test_cancel_program(client, app):
     assert client.post(f"/api/robots/{busy['serial']}/orders/cancel").status_code == 404
 
 
-def test_robot_completion_finishes_task_via_api(client, app):
+def test_robot_completion_finishes_task_via_api(client):
     client.post("/api/robots")
     t = client.post("/api/tasks", json={"node": "n00", "priority": 9}).json()
     robot = next(x for x in client.get("/api/state").json()["robots"]
                  if x["programId"] != "-")
-    app.state.factory.robots[robot["serial"]].finish("n00")  # robot-side mock
+    d = dispatcher()
+    node = d.map.node("n00")
+    d._on_state(robot["serial"], State(  # robot-side: program finished at the goal
+        serial_number=robot["serial"], program_id="", last_node_id="n00",
+        agv_position=AgvPosition(x=node.x, y=node.y, theta=0.0)))
     hist = {x["id"]: x for x in client.get("/api/tasks").json()}
     assert hist[t["id"]]["status"] == "done"
     snap = client.get("/api/state").json()

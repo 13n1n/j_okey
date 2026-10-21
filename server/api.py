@@ -1,31 +1,39 @@
-"""REST API: thin routes over the dispatcher singleton, no logic here."""
+"""REST API: thin routes over module singletons (MAP, the memoized
+dispatcher), no logic here."""
 from __future__ import annotations
 
+import os
 import random
+import threading
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, field_validator
 
-from lib.models import ACTIONS
+from lib.models import ACTIONS, MapGraph
 from server.dispatcher import Dispatcher
 from server.robots_factory import PodmanRobotFactory
 
 router = APIRouter(prefix="/api")
 
+MAP = MapGraph.load(os.environ.get("MAP_FILE", "map/normal.json"))
+
 _NAME_PREFIXES = ["fuzzy", "shiny", "brave", "quick", "silent"]
 _NAME_NOUNS = ["waffle", "pelican", "falcon", "tiger", "panda"]
 _rng = random.Random()
 
+_dispatcher_lock = threading.Lock()
 
-def dispatcher(request: Request) -> Dispatcher:
-    return request.app.state.dispatcher
+
+def dispatcher() -> Dispatcher:
+    with _dispatcher_lock:  # FastAPI runs sync deps in a threadpool
+        return Dispatcher(MAP.name, map_graph=MAP)  # memoized singleton on the map name
 
 
 D = Depends(dispatcher)
 
 
-def factory(request: Request) -> PodmanRobotFactory:
-    return request.app.state.factory
+def factory(d: Dispatcher = D) -> PodmanRobotFactory:
+    return PodmanRobotFactory(d, d.map, map_name=d.map.name)
 
 
 class TaskIn(BaseModel):
@@ -106,7 +114,8 @@ def post_auto(body: AutoIn, d: Dispatcher = D):
 
 
 @router.post("/robots", status_code=201)
-def post_robot(request: Request, body: RobotIn | None = None, d: Dispatcher = D):
+def post_robot(body: RobotIn | None = None, d: Dispatcher = D,
+               f: PodmanRobotFactory = Depends(factory)):
     body = body or RobotIn()
     serial = body.serial or _generate_name(d)
     if body.node is None:
@@ -122,7 +131,7 @@ def post_robot(request: Request, body: RobotIn | None = None, d: Dispatcher = D)
         except KeyError:
             raise HTTPException(422, f"unknown node {node!r}") from None
     try:
-        request.app.state.factory.create(serial, node)
+        f.create(serial, node)
     except ValueError as e:
         raise HTTPException(409, str(e)) from None
     except RuntimeError as e:
@@ -131,10 +140,11 @@ def post_robot(request: Request, body: RobotIn | None = None, d: Dispatcher = D)
 
 
 @router.delete("/robots/{serial}", status_code=204)
-def delete_robot(serial: str, request: Request, d: Dispatcher = D):
+def delete_robot(serial: str, d: Dispatcher = D,
+                 f: PodmanRobotFactory = Depends(factory)):
     if serial not in d.serials():
         raise HTTPException(404, "no such robot")
-    request.app.state.factory.destroy(serial)
+    f.destroy(serial)
 
 
 @router.post("/robots/{serial}/orders/cancel")

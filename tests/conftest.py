@@ -1,38 +1,22 @@
 """Shared test doubles. The robot side (containers + MQTT) is out of scope
-for server tests, so a fake factory and the in-process transport stand in.
+for server tests: the broker client is a Mock, the factory is a fake, and
+MqttTransport.publish_program is patched to echo program acceptance the
+way a real robot would over the wire.
 """
 import uuid
+from unittest.mock import Mock
 
 import pytest
 
+from lib.models import MapGraph
 from lib.rpc import AgvPosition, State
-from server.transport import MemoryTransport
+from server.transport import MqttTransport
 
 
-class FakeRobot:
-    """Mock robot: instantly accepts programs, reports its spawn node,
-    never moves. Tests drive completion via finish()."""
-
-    def __init__(self, serial: str, node_id: str, x: float, y: float,
-                 dispatcher) -> None:
-        self.serial = serial
-        self.dispatcher = dispatcher
-        self._node_id, self._x, self._y = node_id, x, y
-
-    def report(self, program_id: str) -> None:
-        self.dispatcher._on_state(self.serial, State(
-            serial_number=self.serial, program_id=program_id,
-            last_node_id=self._node_id,
-            agv_position=AgvPosition(x=self._x, y=self._y, theta=0.0)))
-
-    def receive_program(self, serial: str, program) -> None:
-        self.report(program.program_id)  # echo acceptance ("" = cancel)
-
-    def finish(self, node_id: str) -> None:
-        """Simulate the robot completing its program at `node_id`."""
-        node = self.dispatcher.map.node(node_id)
-        self._node_id, self._x, self._y = node_id, node.x, node.y
-        self.report("")
+@pytest.fixture(autouse=True)
+def _no_broker(monkeypatch):
+    """No dispatcher ever touches a real broker, in any test."""
+    monkeypatch.setattr("server.dispatcher.connect_broker", lambda *a, **k: Mock())
 
 
 class FakeRobotFactory:
@@ -42,33 +26,44 @@ class FakeRobotFactory:
                  mqtt_host: str = "mosquitto") -> None:
         self.dispatcher = dispatcher
         self.map = map_graph
-        self.robots: dict[str, FakeRobot] = {}
 
     def create(self, serial: str, node_id: str) -> None:
         node = self.map.node(node_id)
         self.dispatcher.register(serial, node_id)
-        robot = self.robots[serial] = FakeRobot(serial, node_id, node.x, node.y,
-                                                self.dispatcher)
-        # program handler first: the initial report may hand it work at once
-        self.dispatcher.transport.register_robot(serial, robot.receive_program)
-        robot.report("")
+        # first telemetry, as a real node would report after startup
+        self.dispatcher._on_state(serial, State(
+            serial_number=serial, last_node_id=node_id,
+            agv_position=AgvPosition(x=node.x, y=node.y, theta=0.0)))
 
     def destroy(self, serial: str) -> None:
-        self.robots.pop(serial, None)
         self.dispatcher.remove_robot(serial)
 
 
-def install_fake_robots(mp, name: str):
-    """Point server.main's out-of-scope dependencies at fakes; returns app."""
+def install_fake_robots(mp):
+    """Point the server's out-of-scope dependencies at fakes; returns app."""
+    import server.api as api_mod
     import server.main as main_mod
-    mp.setattr(main_mod, "MqttTransport", lambda *a, **k: MemoryTransport())
-    mp.setattr(main_mod, "PodmanRobotFactory", FakeRobotFactory)
-    return main_mod.create_app(name=name)
+    from server.dispatcher import Dispatcher
+
+    Dispatcher._instances = {}  # fresh memoized singleton per app
+    mp.setattr(api_mod, "MAP", MapGraph.load("map/normal.json"))
+    mp.setattr("server.dispatcher.connect_broker", lambda *a, **k: Mock())
+
+    def echo(self, program):
+        d = api_mod.dispatcher()
+        robot = d.map.robots.get(self.serial)
+        if robot is not None:  # robot gets the program, echoes acceptance/cancel
+            d._on_state(self.serial, robot.state.model_copy(
+                update={"program_id": program.program_id}))
+
+    mp.setattr(MqttTransport, "publish_program", echo)
+    mp.setattr(api_mod, "PodmanRobotFactory", FakeRobotFactory)
+    return main_mod.create_app()
 
 
 @pytest.fixture
 def app(monkeypatch):
-    return install_fake_robots(monkeypatch, f"api-{uuid.uuid4().hex[:6]}")
+    return install_fake_robots(monkeypatch)
 
 
 @pytest.fixture

@@ -6,7 +6,6 @@ from lib.agent import RobotAgent
 from lib.models import MapGraph
 from lib.rpc import Part, Program, State
 from lib.world import TICK, Body, PhysicalWorld
-from server.transport import MemoryTransport
 
 MAP = MapGraph.load("map/normal.json")
 
@@ -14,14 +13,12 @@ MAP = MapGraph.load("map/normal.json")
 @pytest.fixture
 def rig():
     world = PhysicalWorld(MAP.bounds)
-    transport = MemoryTransport()
     states = []
     node = MAP.node("n22")
     body = world.add_body(Body(node.x, node.y))
     agent = RobotAgent("rob", body, MAP, lambda st: states.append(st))
     agent.set_last_known_node("n22")
-    transport.register_robot("rob", agent.receive_program)
-    return world, transport, agent, states
+    return world, agent, states
 
 
 def program_to(route, heading0=0.0, dwell=None):
@@ -45,15 +42,15 @@ def program_to(route, heading0=0.0, dwell=None):
 
 
 def run(rig, seconds):
-    world, _, agent, _ = rig
+    world, agent, states = rig
     for _ in range(int(round(seconds / TICK))):
         world.step(TICK)
         agent.tick(TICK)
 
 
 def test_drives_route_and_finishes(rig):
-    world, transport, agent, states = rig
-    transport.publish_program("rob", program_to(["n22", "n23", "n24"]))
+    world, agent, states = rig
+    agent.receive_program("rob", program_to(["n22", "n23", "n24"]))
     run(rig, 12.0)
     assert agent.last_node_id == "n24"
     assert states[-1].program_id == ""  # program released
@@ -63,9 +60,9 @@ def test_drives_route_and_finishes(rig):
 
 
 def test_rotate_part_pivots_before_move(rig):
-    world, transport, agent, states = rig
+    world, agent, states = rig
     body = world.bodies[0]
-    transport.publish_program("rob", program_to(["n22", "n12"]))  # north: +90 deg
+    agent.receive_program("rob", program_to(["n22", "n12"]))  # north: +90 deg
     x0 = body.x
     for _ in range(int(0.3 / TICK)):  # 90 deg needs 0.56 s: still pivoting
         world.step(TICK)
@@ -79,10 +76,10 @@ def test_rotate_part_pivots_before_move(rig):
 
 
 def test_dwell_parts_wait_grab_drop(rig):
-    world, transport, agent, states = rig
+    world, agent, states = rig
     for op in ("wait", "grab", "drop"):
         states.clear()
-        transport.publish_program("rob", program_to(["n22", "n23"], dwell=Part(op=op, seconds=0.5)))
+        agent.receive_program("rob", program_to(["n22", "n23"], dwell=Part(op=op, seconds=0.5)))
         run(rig, 8.0)
         waits = [s for s in states if s.waiting]
         assert waits, f"{op} never showed waiting state"
@@ -91,19 +88,19 @@ def test_dwell_parts_wait_grab_drop(rig):
 
 
 def test_empty_program_cancels(rig):
-    world, transport, agent, states = rig
-    transport.publish_program("rob", program_to(["n22", "n23"]))
+    world, agent, states = rig
+    agent.receive_program("rob", program_to(["n22", "n23"]))
     run(rig, 0.5)
     assert agent.status() == "moving"
-    transport.publish_program("rob", Program(program_id="", serial_number="rob"))
+    agent.receive_program("rob", Program(program_id="", serial_number="rob"))
     run(rig, 0.1)
     assert agent.status() == "idle"
 
 
 def test_180_turn_pivots_no_reverse(rig):
-    world, transport, agent, states = rig
+    world, agent, states = rig
     body = world.bodies[0]
-    transport.publish_program("rob", program_to(["n22", "n21"]))  # dead behind
+    agent.receive_program("rob", program_to(["n22", "n21"]))  # dead behind
     min_x = body.x
     for _ in range(int(8 / TICK)):
         world.step(TICK)
@@ -114,10 +111,10 @@ def test_180_turn_pivots_no_reverse(rig):
 
 
 def test_wall_grind_raises_error(rig):
-    world, transport, agent, states = rig
+    world, agent, states = rig
     body = world.bodies[0]
     body.x = MAP.bounds.x1 - body.radius - 0.05  # hugging the east wall
-    transport.publish_program("rob", Program(program_id="p9", serial_number="rob", parts=[
+    agent.receive_program("rob", Program(program_id="p9", serial_number="rob", parts=[
         Part(op="move", meters=3.0, node=None)]))  # blind move into the wall
     run(rig, 2.0)
     assert any(e.error_type == "wallCollision" for e in states[-1].errors)
@@ -125,8 +122,8 @@ def test_wall_grind_raises_error(rig):
 
 
 def test_unknown_node_part_skipped(rig):
-    world, transport, agent, states = rig
-    transport.publish_program("rob", Program(program_id="p8", serial_number="rob", parts=[
+    world, agent, states = rig
+    agent.receive_program("rob", Program(program_id="p8", serial_number="rob", parts=[
         Part(op="move", meters=1.0, node="nope"),
         Part(op="move", meters=1.0, node="n23")]))
     run(rig, 8.0)

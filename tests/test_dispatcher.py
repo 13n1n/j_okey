@@ -3,15 +3,17 @@ import uuid
 import pytest
 
 from lib.models import MapGraph, Task
+from lib.protos import RoboProto
 from lib.rpc import AgvPosition, State
 from server.dispatcher import Dispatcher
-from server.transport import MemoryTransport
 
-MAP = MapGraph.load("map/normal.json")
+MAP = MapGraph.load("map/normal.json")  # read-only lookups (coords, nodes)
 
 
 def make_dispatcher() -> Dispatcher:
-    return Dispatcher(f"test-{uuid.uuid4().hex[:6]}", MAP, MemoryTransport())
+    # fresh map per test: the fleet lives on it (map.robots)
+    return Dispatcher(f"test-{uuid.uuid4().hex[:6]}",
+                      map_graph=MapGraph.load("map/normal.json"))
 
 
 def add_robot(d: Dispatcher, serial: str, node_id: str = "n22") -> None:
@@ -67,11 +69,11 @@ def test_remove_queued_is_lazy():
 
 def test_singleton_metaclass_memoizes_on_name():
     name = f"memo-{uuid.uuid4().hex[:6]}"
-    transport = MemoryTransport()
-    d1 = Dispatcher(name, MAP, transport)
-    d2 = Dispatcher(name, MAP, MemoryTransport())  # same name -> same instance
+    d1 = Dispatcher(name, map_graph=MapGraph.load("map/normal.json"))
+    d2 = Dispatcher(name, map_graph=MapGraph.load("map/normal.json"))  # same name -> same instance
     assert d1 is d2
-    d3 = Dispatcher(f"other-{uuid.uuid4().hex[:6]}", MAP, transport)
+    d3 = Dispatcher(f"other-{uuid.uuid4().hex[:6]}",
+                    map_graph=MapGraph.load("map/normal.json"))
     assert d1 is not d3
 
 
@@ -84,6 +86,7 @@ def test_ghost_states_ignored():
 def test_register_then_states_update_record():
     d = make_dispatcher()
     d.register("r1", "n22")
+    assert isinstance(d.map.robots["r1"], RoboProto)  # Robot satisfies the protocol
     assert d.serials() == ["r1"]
     snap = d.snapshot()["robots"][0]
     assert snap["status"] == "offline"  # registered but no telemetry yet

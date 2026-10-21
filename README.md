@@ -23,7 +23,7 @@ itself through the mounted podman socket (`robot_sim/node.py` +
 Teardown: `podman compose down --remove-orphans && podman rm -f $(podman ps -aq --filter label=j_okey=1)`.
 
 Tests (no broker, no ROS, no podman needed — out-of-scope interfaces are
-faked):
+mocked: fake broker client, echoed program acceptance, fake factory):
 
 ```bash
 uv sync                # deps + dev tools from the committed uv.lock
@@ -53,10 +53,20 @@ server/
 │                        queue.PriorityQueue of comparable Tasks with lazy
 │                         deletion, event-driven assignment (on task submit
 │                         or incoming idle State), fleet view built only
-│                         from incoming States
-├── transport.py         Transport ABC — MemoryTransport (tests) | MqttTransport
-├── main.py              app factory + lifespan (MQTT connect, static UI)
-├── api.py               REST routes (thin)
+│                         from incoming States (the fleet itself is the
+│                         robots dict on the MapGraph)
+├── transport.py         connect_broker (the one shared MQTT client) +
+│                        abstract MqttTransport: a per-robot wire over it
+│                        (<topic>/state subscription with its own callback,
+│                        <topic>/program publishing)
+├── robot.py             Robot(MqttTransport, RobotRecord): one dispatcher-side
+│                        robot — record + wire mixin, `status` property,
+│                        remaining_route(); registered/unregistered by the
+│                        Dispatcher (register/remove_robot)
+├── main.py              app factory (static UI); no lifespan, no app.state —
+│                        the dispatcher singleton realizes itself lazily
+├── api.py               REST routes (thin): module MAP singleton + memoized
+│                        dispatcher dependency
 ├── robots_factory.py    PodmanRobotFactory: one labelled container per robot,
 │                        started through the podman socket; destroy -> rm -f
 └── static/index.html    one-shot UI: example.html replica, AJAX 250 ms,
@@ -64,6 +74,9 @@ server/
                          drawn at their last reported pose (no interpolation)
 robot_sim/
 ├── runtime.py           ROS-free runtime: shared world+agent + embedded MQTT
+│                        + restart checkpoint (pose/rotation/program progress,
+│                        5 Hz, container-local — a restarted container resumes
+│                        its task or idles from the last pose)
 └── node.py              rclpy shell (params, ~/pose, ~/status topics)
 deploy: Containerfile (dispatch | robot build targets), compose.yaml,
 mosquitto.conf — all at repo root
@@ -96,5 +109,6 @@ orange in the UI, the whole route is drawn as an orange polyline.
 ## Intentionally out of scope (v0.1)
 
 Parallel-order arbitration beyond any-idle-robot, node/edge reservations,
-deadlock avoidance, WASD teleoperation, battery, persistence. One seam is
-in place: the `Transport` ABC (fleet dict in the dispatcher aside).
+deadlock avoidance, WASD teleoperation, battery, persistence. The mocking
+seams in place: `connect_broker` (one shared MQTT client) and
+`MqttTransport.publish_program` (the wire robots answer on).

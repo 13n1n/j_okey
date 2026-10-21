@@ -9,7 +9,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel, Field, PrivateAttr, computed_field, model_validator
+from pydantic import (BaseModel, ConfigDict, Field, PrivateAttr, computed_field,
+                      model_validator)
+
+from lib.protos import RoboProto
 
 
 class PathNotFound(Exception):
@@ -49,9 +52,13 @@ class MapGraph(BaseModel):
     Obstacles are blocked node ids: shortest_path treats every edge through
     a blocked node as infinitely expensive (the node is never entered)."""
 
+    model_config = ConfigDict(arbitrary_types_allowed=True)
+
     name: str
     bounds: Bounds
     edges: list[Edge]
+    # fleet registry injected by the server: serial -> Robot; kept out of dumps
+    robots: dict[str, RoboProto] = Field(default_factory=dict, exclude=True)
     _blocked: set[str] = PrivateAttr(default_factory=set)
 
     @computed_field

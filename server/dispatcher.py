@@ -1,7 +1,7 @@
 """Dispatcher: part of the web server, a memoized singleton managing all
 robots and the prioritized task queue. Robots live elsewhere (ROS2 pods)
 and report over MQTT; this class only sends programs and tracks the last
-State each robot reported.
+State each robot reported (the fleet itself lives on the map: map.robots).
 
 Assignment is event-driven: a new task or an incoming idle State hands
 queued work to any connected idle robot (priority desc, FIFO within a
@@ -15,49 +15,25 @@ from __future__ import annotations
 
 import itertools
 import math
+import os
 import queue
 import random
 import threading
-import time
 
 from pysingleton import PyMemoized
 
 from lib.models import ACTIONS, MapGraph, PathNotFound, Task
-from lib.rpc import AgvPosition, Part, Program, State
+from lib.rpc import Part, Program, State
 from lib.world import angle_diff
-from server.transport import Transport
-
-CONNECTED_TIMEOUT = 2.0  # s without a state -> robot counts as offline
-
-
-class RobotRecord:
-    def __init__(self, serial: str, node_id: str, x: float, y: float) -> None:
-        self.serial = serial
-        self.state = State(serial_number=serial, last_node_id=node_id,
-                           agv_position=AgvPosition(x=x, y=y, theta=0.0))
-        self.updated = 0.0
-        self.program: Program | None = None
-        self.task_id: str | None = None
-
-    def apply(self, state: State) -> None:
-        self.state = state
-        self.updated = time.monotonic()
-
-    def connected(self) -> bool:
-        return (time.monotonic() - self.updated) < CONNECTED_TIMEOUT
-
-    def idle(self) -> bool:
-        return self.connected() and not self.state.program_id
+from server.robot import Robot
+from server.transport import connect_broker
 
 
 class Dispatcher(metaclass=PyMemoized):
-    _PYMEMOIZED_WEAKREF = True
-
-    def __init__(self, name: str, map_graph: MapGraph, transport: Transport) -> None:
+    def __init__(self, name: str = "default", *, map_graph: MapGraph = None) -> None:
         self.name = name
         self.map = map_graph
-        self.transport = transport
-        self._records: dict[str, RobotRecord] = {}
+        self._client = connect_broker(os.environ.get("MQTT_HOST", "mosquitto"))
         self._tasks: dict[str, Task] = {}  # every task ever submitted (id -> Task)
         self._queue: queue.PriorityQueue = queue.PriorityQueue()
         self._seq = itertools.count()  # submission order, for FIFO within a priority
@@ -65,48 +41,50 @@ class Dispatcher(metaclass=PyMemoized):
         self.auto_events = False
         self._rng = random.Random()
         self._lock = threading.RLock()
-        transport.on_state(self._on_state)
 
     # --- robots ---------------------------------------------------------------
-    def register(self, serial: str, node_id: str) -> RobotRecord:
+    def register(self, serial: str, node_id: str) -> Robot:
         """Track a robot (e.g. a freshly spawned container) before its first
-        State; it shows as offline until telemetry arrives."""
+        State; it shows as offline until telemetry arrives. Subscribes its
+        own MQTT wire inside Robot."""
         with self._lock:
-            if serial in self._records:
+            if serial in self.map.robots:
                 raise ValueError(f"robot {serial!r} already exists")
             node = self.map.node(node_id)
-            record = self._records[serial] = RobotRecord(serial, node_id, node.x, node.y)
-            return record
+            robot = Robot(serial, node_id, node.x, node.y, self._client, self._on_state)
+            self.map.robots[serial] = robot
+            return robot
 
     def remove_robot(self, serial: str) -> bool:
-        """Forget a robot; the container teardown is the factory's job."""
+        """Forget a robot and drop its MQTT wire; the container teardown is
+        the factory's job."""
         with self._lock:
-            record = self._records.get(serial)
-            if record is None:
+            robot = self.map.robots.get(serial)
+            if robot is None:
                 return False
-            if record.task_id == self._active_task_id:
+            if robot.task_id == self._active_task_id:
                 self._cancel_active_task()
-            self.transport.publish_program(serial, Program(program_id="", serial_number=serial))
-            self.transport.unregister_robot(serial)
-            self._records.pop(serial, None)
+            robot.publish_program(Program(program_id="", serial_number=serial))
+            robot.close()
+            del self.map.robots[serial]
             return True
 
     def serials(self) -> list[str]:
-        return sorted(self._records)
+        return sorted(self.map.robots)
 
     def _on_state(self, serial: str, state: State) -> None:
         with self._lock:
-            record = self._records.get(serial)
-            if record is None:
+            robot = self.map.robots.get(serial)
+            if robot is None:
                 return  # unknown serial (server restarted, container left over): ignore
-            prev_program = record.state.program_id
-            record.apply(state)
+            prev_program = robot.state.program_id
+            robot.apply(state)
             if prev_program and not state.program_id:  # program finished or cancelled
-                task = self._tasks.get(record.task_id or "")
+                task = self._tasks.get(robot.task_id or "")
                 if task is not None and task.status == "active":
                     task.status = "done"
-                record.task_id = None
-                record.program = None
+                robot.task_id = None
+                robot.program = None
                 if task is not None and self._active_task_id == task.id:
                     self._active_task_id = None
             if not state.program_id:  # robot is idle: maybe hand it work
@@ -157,13 +135,13 @@ class Dispatcher(metaclass=PyMemoized):
 
     def cancel_robot(self, serial: str) -> bool:
         with self._lock:
-            record = self._records.get(serial)
-            if record is None or not record.state.program_id:
+            robot = self.map.robots.get(serial)
+            if robot is None or not robot.state.program_id:
                 return False
-            self.transport.publish_program(serial, Program(program_id="", serial_number=serial))
-            task = self._tasks.get(record.task_id or "")
-            record.task_id = None
-            record.program = None
+            robot.publish_program(Program(program_id="", serial_number=serial))
+            task = self._tasks.get(robot.task_id or "")
+            robot.task_id = None
+            robot.program = None
             if task is not None and self._active_task_id == task.id:
                 self._cancel_active_task()
             return True
@@ -207,7 +185,8 @@ class Dispatcher(metaclass=PyMemoized):
             task = self._next_task()
             if task is None:
                 return
-            robot = next((r for r in (self._records[s] for s in self.serials())
+            robot = next((r for r in sorted(self.map.robots.values(),
+                                            key=lambda x: x.serial)
                           if r.idle() and r.serial not in assigned), None)
             if robot is None:
                 self._queue.put(task)  # nobody idle: back in the queue
@@ -224,52 +203,20 @@ class Dispatcher(metaclass=PyMemoized):
             robot.program = program
             robot.task_id = task.id
             self._active_task_id = task.id
-            self.transport.publish_program(robot.serial, program)
+            robot.publish_program(program)
             assigned.add(robot.serial)
 
     # --- snapshots -------------------------------------------------------------------
-    def robot_status(self, record: RobotRecord) -> str:
-        if not record.connected():
-            return "offline"
-        st = record.state
-        if st.errors:
-            return "error"
-        if st.waiting:
-            return "waiting"
-        if st.program_id:
-            return "moving"
-        return "idle"
-
-    @staticmethod
-    def _remaining_route(record: RobotRecord) -> tuple[list[str], list[str]]:
-        """Orange highlight = not-yet-driven path only: program move nodes
-        after the robot's lastNodeId; the driven tail is dropped."""
-        program = record.program
-        if program is None or not record.state.program_id:
-            return [], []
-        route = program.route()
-        head = record.state.last_node_id
-        try:
-            remaining = route[route.index(head) + 1:] if head in route else route
-        except ValueError:
-            remaining = route
-        if head and (not remaining or remaining[0] != head):
-            remaining = [head] + remaining  # line starts under the robot
-        action_nodes = []
-        if program.dwell_part() is not None and remaining:
-            action_nodes = [remaining[-1]]  # goal node stays orange until the dwell ends
-        return remaining, action_nodes
-
     def snapshot(self) -> dict:
         with self._lock:
             robots = []
             for serial in self.serials():
-                r = self._records[serial]
+                r = self.map.robots[serial]
                 pos = r.state.agv_position
-                route, action_nodes = self._remaining_route(r)
+                route, action_nodes = r.remaining_route()
                 robots.append({
                     "serial": serial,
-                    "status": self.robot_status(r),
+                    "status": r.status,
                     "x": pos.x if pos else None,
                     "y": pos.y if pos else None,
                     "theta": pos.theta if pos else None,

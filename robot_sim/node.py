@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """ROS 2 (Jazzy) robot simulator node with the MQTT client embedded in-process.
 
-Parameters: robot_name, map_file, init_x, init_y, mqtt_host, mqtt_port.
+Parameters: robot_name, map_file, init_x, init_y, mqtt_host, mqtt_port,
+state_file (restart checkpoint: resumes pose + running program).
 ROS topics (ecosystem compliance / inspection): ~/pose (PoseStamped),
 ~/status (String, full VDA5050 state JSON) at 10 Hz.
 VDA5050-style RPC transport runs on MQTT: uagv/<name>/program in,
@@ -34,6 +35,7 @@ class RobotNode(Node):
         self.declare_parameter("init_y", 1.0)
         self.declare_parameter("mqtt_host", "mosquitto")
         self.declare_parameter("mqtt_port", 1883)
+        self.declare_parameter("state_file", "/tmp/j_okey_state.json")
 
         name = self.get_parameter("robot_name").value
         self.runtime = RobotRuntime(
@@ -43,6 +45,7 @@ class RobotNode(Node):
             init_y=float(self.get_parameter("init_y").value),
             mqtt_host=self.get_parameter("mqtt_host").value,
             mqtt_port=int(self.get_parameter("mqtt_port").value),
+            state_file=self.get_parameter("state_file").value,
         )
 
         topic_ns = "/" + re.sub(r"[^a-zA-Z0-9_]", "_", name)

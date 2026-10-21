@@ -2,13 +2,16 @@
 
 ROS-free so it is unit-testable anywhere; robot_sim/node.py is the thin
 rclpy shell around this. One process, one container: VDA5050 orders arrive
-on uagv/<serial>/order, states leave on uagv/<serial>/state.
+on uagv/<serial>/order, states leave on uagv/<serial>/state. Pose and
+program progress are checkpointed (5 Hz) so a container restart resumes
+mid-task from the last position and rotation.
 """
 from __future__ import annotations
 
 import json
 import threading
 import time
+from pathlib import Path
 
 from lib.agent import RobotAgent
 from lib.models import MapGraph
@@ -23,7 +26,8 @@ except ImportError:  # pragma: no cover - tests inject fakes
 
 class RobotRuntime:
     def __init__(self, serial: str, map_file: str, init_x: float, init_y: float,
-                 mqtt_host: str = "mosquitto", mqtt_port: int = 1883, client=None):
+                 mqtt_host: str = "mosquitto", mqtt_port: int = 1883, client=None,
+                 state_file: str | Path = "/tmp/j_okey_state.json"):
         self.serial = serial
         self.map = MapGraph.load(map_file)
         self.world = PhysicalWorld(self.map.bounds)
@@ -32,6 +36,8 @@ class RobotRuntime:
                       key=lambda n: (n.x - init_x) ** 2 + (n.y - init_y) ** 2)
         self.agent = RobotAgent(serial, self.body, self.map, self._publish_state)
         self.agent.set_last_known_node(nearest.id)
+        self._state_file = Path(state_file)
+        self._restore()
         self._lock = threading.Lock()
         self._host, self._port = mqtt_host, mqtt_port
         self._external = client is not None
@@ -85,6 +91,25 @@ class RobotRuntime:
         self._client.publish(
             f"uagv/{self.serial}/state",
             state.model_dump_json(by_alias=True, exclude_none=True), qos=1)
+        self._save(state)
+
+    # --- checkpoint ------------------------------------------------------------
+    def _save(self, state: State) -> None:
+        pos = state.agv_position
+        data = {"x": pos.x, "y": pos.y, "theta": pos.theta,
+                **self.agent.checkpoint()}
+        tmp = self._state_file.with_suffix(".tmp")  # atomic on POSIX rename
+        tmp.write_text(json.dumps(data))
+        tmp.replace(self._state_file)
+
+    def _restore(self) -> None:
+        try:
+            data = json.loads(self._state_file.read_text())
+        except (OSError, ValueError):
+            return  # no/rotten checkpoint: fresh start
+        self.body.x, self.body.y = data["x"], data["y"]
+        self.body.heading = data["theta"]
+        self.agent.restore(data)
 
     # --- simulation -----------------------------------------------------------
     def tick(self, dt: float) -> None:

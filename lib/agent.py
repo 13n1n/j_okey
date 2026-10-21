@@ -174,6 +174,28 @@ class RobotAgent:
     def set_last_known_node(self, node_id: str) -> None:
         self._last_known_node = node_id
 
+    # --- persistence -----------------------------------------------------------
+    def checkpoint(self) -> dict:
+        """Execution state for RobotRuntime to persist across container restarts."""
+        return {
+            "program": self._program.model_dump_json() if self._program else "",
+            "partIndex": self._part_index,
+            "rotateTo": self._rotate_to,
+            "blindLeft": self._blind_left,
+            "dwell": self._dwell,
+            "lastNode": self._last_known_node,
+        }
+
+    def restore(self, checkpoint: dict) -> None:
+        """Resume exactly where a previous process left off (container restart)."""
+        program = checkpoint.get("program") or ""
+        self._program = Program.model_validate_json(program) if program else None
+        self._part_index = checkpoint.get("partIndex", 0)
+        self._rotate_to = checkpoint.get("rotateTo")
+        self._blind_left = checkpoint.get("blindLeft")
+        self._dwell = checkpoint.get("dwell", 0.0)
+        self._last_known_node = checkpoint.get("lastNode", "")
+
     def build_state(self) -> State:
         return State(
             serial_number=self.serial,
