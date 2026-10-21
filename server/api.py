@@ -6,7 +6,7 @@ import random
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, field_validator
 
-from lib.models import ACTIONS, MapGraph
+from lib.models import ACTIONS, MapGraph, PathNotFound
 from server.dispatcher import Dispatcher
 from server.robots_factory import PodmanRobotFactory
 
@@ -38,9 +38,17 @@ class AutoIn(BaseModel):
     enabled: bool
 
 
+class SpawnIn(BaseModel):
+    node: str | None = None  # click-to-spawn: None = any free node
+
+
 class RobotIn(BaseModel):
     serial: str | None = None
     node: str | None = None
+
+
+class GotoIn(BaseModel):
+    node: str
 
 
 def _generate_name(d: Dispatcher) -> str:
@@ -101,8 +109,15 @@ def delete_queue(task_id: str):
 
 
 @router.post("/events/spawn", status_code=201)
-def post_spawn_event():
-    return Dispatcher(MAP.name, map_graph=MAP).spawn_random_event().model_dump(mode="json")
+def post_spawn_event(body: SpawnIn | None = None):
+    d = Dispatcher(MAP.name, map_graph=MAP)
+    node = body.node if body else None
+    if node is not None:
+        try:
+            d.map.node(node)
+        except KeyError:
+            raise HTTPException(422, f"unknown node {node!r}") from None
+    return d.spawn_random_event(node).model_dump(mode="json")
 
 
 @router.post("/events/auto")
@@ -144,6 +159,23 @@ def delete_robot(serial: str):
     if serial not in d.serials():
         raise HTTPException(404, "no such robot")
     PodmanRobotFactory(d, d.map, map_name=d.map.name).destroy(serial)
+
+
+@router.post("/robots/{serial}/goto", status_code=201)
+def post_goto(serial: str, body: GotoIn):
+    d = Dispatcher(MAP.name, map_graph=MAP)
+    try:
+        d.map.node(body.node)
+    except KeyError:
+        raise HTTPException(422, f"unknown node {body.node!r}") from None
+    if serial not in d.serials():
+        raise HTTPException(404, "no such robot")
+    try:
+        return d.goto(serial, body.node).model_dump(mode="json")
+    except ValueError as e:  # busy robot
+        raise HTTPException(409, str(e)) from None
+    except PathNotFound:
+        raise HTTPException(409, f"no free route {serial!r} -> {body.node!r}") from None
 
 
 @router.post("/robots/{serial}/orders/cancel")

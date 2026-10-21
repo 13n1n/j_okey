@@ -2,10 +2,11 @@ import uuid
 
 import pytest
 
-from lib.models import MapGraph, Task
+from lib.models import MapGraph, PathNotFound, Task
 from lib.protos import RoboProto
 from lib.rpc import AgvPosition, State
 from server.dispatcher import Dispatcher
+from server.transport import MqttTransport
 
 MAP = MapGraph.load("map/normal.json")  # read-only lookups (coords, nodes)
 
@@ -27,11 +28,13 @@ def add_robot(d: Dispatcher, serial: str, node_id: str = "n22") -> None:
 
 
 def report(d: Dispatcher, serial: str, program_id: str = "",
-           node_id: str = "n22") -> None:
+           node_id: str = "n22", gated: bool = False,
+           part_index: int = 0) -> None:
     """Feed one State for `serial` (program echo / progress / completion)."""
     node = MAP.node(node_id)
     d._on_state(serial, State(serial_number=serial, program_id=program_id,
-                              last_node_id=node_id,
+                              part_index=part_index, last_node_id=node_id,
+                              gated=gated,
                               agv_position=AgvPosition(x=node.x, y=node.y,
                                                        theta=0.0)))
 
@@ -310,6 +313,222 @@ def test_duplicate_serial_rejected():
     d.register("r1", "n22")
     with pytest.raises(ValueError):
         d.register("r1", "n26")
+
+
+def test_compile_stay_on_node_is_one_second_wait():
+    d = make_dispatcher()
+    task = Task(id="t9", node="n22", action="grab", duration=2.0)  # goal == start
+    program = d._compile(task, "r1", "n22", heading=0.0)
+    assert [(p.op, p.seconds) for p in program.parts] == [("wait", 1.0), ("grab", 2.0)]
+
+
+def test_spawn_event_targets_free_nodes():
+    d = make_dispatcher()
+    add_robot(d, "r1", "n22")  # an idle robot occupies its node
+    t = d.spawn_random_event()
+    assert t.node != "n22"
+    assert d.spawn_random_event("n33").node == "n33"  # directed spawn on a node
+
+
+def test_goto_direct_order():
+    d = make_dispatcher()
+    add_robot(d, "r1", "n22")
+    t = d.goto("r1", "n24")
+    assert t.status == "active" and t.assigned_to == "r1"
+    assert d.map.robots["r1"].program.route() == ["n23", "n24"]
+    with pytest.raises(ValueError, match="busy"):
+        d.goto("r1", "n00")  # already has the direct order
+    with pytest.raises(ValueError, match="no such robot"):
+        d.goto("ghost", "n00")
+
+
+def test_goto_gives_way_over_idle_blocker():
+    d = make_dispatcher()
+    add_robot(d, "r2", "n22")
+    add_robot(d, "r3", "n25")     # idle blocker on the only gateway
+    queued = d.goto("r2", "n26")
+    assert queued.status == "queued"  # not an error: the path is clearable
+    assert queued.preferred == "r2"   # the order keeps its robot
+    r3 = d.map.robots["r3"]
+    assert r3.task_id is not None     # ...because the blocker was ordered aside
+    moved = r3.program.route()[0]
+    assert moved in ("n15", "n35")    # one hop, away from r2 (n26 is the goal)
+    report(d, "r3", node_id=moved)    # blocker off the gateway
+    report(d, "r2")                   # any state retriggers assignment
+    assert queued.status == "active"
+    assert d.map.robots["r2"].program.route()[-1] == "n26"
+
+
+def test_queued_goto_is_never_stolen_by_another_robot():
+    """The reported bug: tiger's directed order was taken by an idle
+    bystander after the blocker gave way."""
+    d = make_dispatcher()
+    add_robot(d, "a-bystander", "n22")  # sorts first, idle: the would-be thief
+    add_robot(d, "b-tiger", "n35")      # the requester
+    add_robot(d, "c-blocker", "n25")    # idle blocker on the only gateway
+    queued = d.goto("b-tiger", "n26")
+    assert queued.status == "queued" and queued.preferred == "b-tiger"
+    moved = d.map.robots["c-blocker"].program.route()[0]
+    report(d, "c-blocker", node_id=moved)  # gateway cleared
+    report(d, "a-bystander")               # bystander's state triggers _assign
+    assert queued.status == "active" and queued.assigned_to == "b-tiger"
+    assert d.map.robots["a-bystander"].task_id is None  # never the thief
+
+
+def test_preferred_task_waits_for_its_busy_robot():
+    d = make_dispatcher()
+    add_robot(d, "r1", "n22")
+    add_robot(d, "r2", "n36")   # requester, parked on the far arm
+    t_busy = d.submit_task("n00")  # r1 takes it (r2 also idle; r1 sorts first)
+    assert t_busy.assigned_to == "r1"
+    directed = Task(node="n01", seq=99, preferred="r1")  # r1's directed order
+    d.journal[directed.id] = directed
+    d._queue.put(directed)
+    report(d, "r2")  # trigger: r1 busy, r2 idle — but the order is r1's
+    assert directed.status == "queued"
+    assert d.map.robots["r2"].task_id is None  # nobody steals it
+    report(d, "r1", program_id=t_busy.id)          # acceptance
+    report(d, "r1", program_id="", node_id="n00")  # r1 finishes: frees
+    report(d, "r2")
+    assert directed.status == "active" and directed.assigned_to == "r1"
+
+
+def test_remove_robot_cancels_its_queued_directed_orders():
+    d = make_dispatcher()
+    add_robot(d, "r2", "n22")
+    add_robot(d, "r3", "n25")
+    queued = d.goto("r2", "n26")  # blocked: queued with preferred=r2
+    assert queued.status == "queued"
+    assert d.remove_robot("r2") is True
+    assert queued.status == "cancelled"
+
+
+def test_goto_blocked_by_busy_robot_raises():
+    d = make_dispatcher()
+    add_robot(d, "r1", "n22")
+    add_robot(d, "r2", "n25")
+    d.goto("r2", "n15")           # r2 is busy holding the gateway
+    with pytest.raises(PathNotFound):
+        d.goto("r1", "n26")       # no idle blocker can clear it -> 409
+
+
+def test_blocked_path_sends_idle_blocker_away():
+    d = make_dispatcher()
+    add_robot(d, "r1", "n22")
+    add_robot(d, "r2", "n25")  # idle on the only gateway to n26
+    t = d.submit_task("n26")
+    assert t.status == "queued"  # blocked: requeued
+    r2 = d.map.robots["r2"]
+    assert r2.task_id is not None  # ...but the blocker got a direct order
+    moved = r2.program.route()
+    assert len(moved) == 1 and moved[0] in ("n15", "n35")  # one hop, AWAY from r1
+    assert moved[0] != "n26"  # never onto the requester's goal
+    report(d, "r2", node_id=moved[0])  # give-way done, gateway free
+    report(d, "r1")           # any state retriggers assignment
+    assert t.status == "active"
+
+
+def test_busy_blocker_keeps_its_own_task():
+    d = make_dispatcher()
+    add_robot(d, "r1", "n22")
+    add_robot(d, "r2", "n25")
+    keep = d.goto("r2", "n15")  # r2 is busy holding the gateway
+    t = d.submit_task("n26")
+    assert t.status == "queued"
+    assert d.map.robots["r2"].task_id == keep.id  # not sent away
+
+
+def test_only_nearest_idle_blocker_moves():
+    d = make_dispatcher()
+    add_robot(d, "r1", "n22")
+    add_robot(d, "r2", "n24")  # nearer to r1
+    add_robot(d, "r3", "n25")  # farther, also on the only path
+    d.submit_task("n26")
+    assert d.map.robots["r2"].task_id is not None  # nearest moved
+    assert d.map.robots["r3"].task_id is None       # the rest stay put
+    assert d.map.robots["r2"].program.route()[0] in ("n14", "n34")  # away hop
+
+
+def test_gated_robot_confirmed_when_next_hop_free(monkeypatch):
+    d = make_dispatcher()
+    add_robot(d, "r1", "n22")
+    t = d.submit_task("n24")
+    report(d, "r1", program_id=t.id)
+    confirms: list[str] = []
+    monkeypatch.setattr(MqttTransport, "publish_confirm",
+                        lambda self, node: confirms.append(node))
+    report(d, "r1", program_id=t.id, node_id="n23", gated=True, part_index=1)
+    assert confirms == ["n23"]  # next hop n24 is free -> departure released
+
+
+def test_gated_robot_rerouted_around_new_occupation(monkeypatch):
+    d = make_dispatcher()
+    add_robot(d, "r1", "n22")
+    t = d.submit_task("n24")           # r1 assigned n22 -> n23 -> n24
+    report(d, "r1", program_id=t.id)
+    add_robot(d, "r2", "n23")          # r2 occupies the route AFTER assignment
+    confirms: list[str] = []
+    flashed = []
+    monkeypatch.setattr(MqttTransport, "publish_confirm",
+                        lambda self, node: confirms.append(node))
+    monkeypatch.setattr(MqttTransport, "publish_program",
+                        lambda self, p: flashed.append(p))
+    report(d, "r1", program_id=t.id, node_id="n22", gated=True)  # gated at start
+    assert flashed and not confirms
+    assert flashed[0].route() != ["n23", "n24"]  # detoured around r2...
+    assert flashed[0].route()[-1] == "n24"       # ...to the same goal
+    assert t.status == "active" and d.map.robots["r1"].task_id == t.id
+
+
+def test_gated_robot_holds_until_gateway_frees(monkeypatch):
+    d = make_dispatcher()
+    add_robot(d, "r1", "n22")
+    t = d.submit_task("n26")           # n26 is reachable only through n25
+    report(d, "r1", program_id=t.id)
+    add_robot(d, "r2", "n25")
+    d.goto("r2", "n15")                # r2 is busy holding the gateway
+    confirms: list[str] = []
+    flashed = []
+    monkeypatch.setattr(MqttTransport, "publish_confirm",
+                        lambda self, node: confirms.append(node))
+    monkeypatch.setattr(MqttTransport, "publish_program",
+                        lambda self, p: flashed.append(p))
+    report(d, "r1", program_id=t.id, node_id="n24", gated=True, part_index=2)
+    assert not confirms and not flashed  # holds (a busy blocker is never sent away)
+    report(d, "r2", program_id="", node_id="n15")  # gateway freed
+    report(d, "r1", program_id=t.id, node_id="n24", gated=True, part_index=2)
+    assert confirms == ["n24"] and not flashed  # original route confirmed
+
+
+def test_gated_hold_clears_idle_blocker(monkeypatch):
+    d = make_dispatcher()
+    add_robot(d, "r1", "n22")
+    t = d.submit_task("n26")
+    report(d, "r1", program_id=t.id)
+    add_robot(d, "r3", "n25")          # idle blocker appears on the route
+    confirms: list[str] = []
+    flashed = []
+    monkeypatch.setattr(MqttTransport, "publish_confirm",
+                        lambda self, node: confirms.append(node))
+    monkeypatch.setattr(MqttTransport, "publish_program",
+                        lambda self, p: flashed.append(p))
+    report(d, "r1", program_id=t.id, node_id="n24", gated=True, part_index=2)
+    assert confirms == []              # r1 still holds...
+    assert flashed and flashed[0].serial_number == "r3"  # ...while r3 is sent away
+    assert d.map.robots["r3"].task_id is not None
+
+
+def test_gated_robot_at_goal_dwell_ignored(monkeypatch):
+    d = make_dispatcher()
+    add_robot(d, "r1", "n22")
+    t = d.submit_task("n23", action="grab", duration=2.0)
+    report(d, "r1", program_id=t.id)
+    confirms: list[str] = []
+    monkeypatch.setattr(MqttTransport, "publish_confirm",
+                        lambda self, node: confirms.append(node))
+    report(d, "r1", program_id=t.id, node_id="n23", gated=True,
+           part_index=1)  # arrived, dwelling
+    assert confirms == []  # no next move: nothing to gate
 
 
 def test_auto_events():

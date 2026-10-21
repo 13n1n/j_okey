@@ -14,7 +14,13 @@ from lib.protos import RoboProto
 
 
 class PathNotFound(Exception):
-    """No route between two nodes (unknown node or busy traffic cut the graph)."""
+    """No route between two nodes (unknown node or busy traffic cut the
+    graph). `blockers` are the robots occupying the traffic-free path —
+    the dispatcher may send idle ones away (give way)."""
+
+    def __init__(self, message: str, blockers=()) -> None:
+        super().__init__(message)
+        self.blockers = list(blockers)
 
 
 class Bounds(BaseModel):
@@ -48,9 +54,11 @@ class MapGraph(BaseModel):
     nodes list is derived from them), adjacency, fleet and search live here
     too.
 
-    Routing is traffic-aware by default: an edge touching any node on a
-    current robot's program path costs infinity, so paths never cross a
-    busy route (an infinite total cost means no route -> PathNotFound)."""
+    Routing is traffic-aware by default: an edge touching a node no other
+    route may enter — any robot's current node (occupied, idle or not) or
+    any node still ahead on a robot's route (the driven tail is freed as
+    it advances) — costs infinity, so paths never cross busy traffic (an
+    infinite total cost means no route -> PathNotFound)."""
 
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
@@ -122,6 +130,28 @@ class MapGraph(BaseModel):
     def parking_ids(self) -> list[str]:
         return sorted(n.id for n in self.nodes if n.type == "parking")
 
+    def occupancy(self, exclude_serial: str | None = None) -> dict[str, list]:
+        """Node id -> robots no other route may touch there (except the
+        excluded robot's own): every robot's current node — an occupied node
+        is blocked, idle or not — plus, per programmed robot, the route
+        still ahead of it."""
+        occ: dict[str, list] = {}
+        for r in self.robots.values():
+            if r.serial == exclude_serial:
+                continue
+            node = r.state.last_node_id or ""
+            reserved = {node} if node else set()
+            if r.program is not None:
+                route = r.program.route()
+                head = route.index(node) if node in route else 0
+                reserved.update(route[head:])
+            for n in reserved:
+                occ.setdefault(n, []).append(r)
+        return occ
+
+    def busy_nodes(self, exclude_serial: str | None = None) -> set[str]:
+        return set(self.occupancy(exclude_serial))
+
     # --- search ---------------------------------------------------------------
     def _adjacency(self) -> dict[str, list[tuple[str, Edge]]]:
         """Neighbor -> Edge as traversed: e.end is always the node entered."""
@@ -135,23 +165,45 @@ class MapGraph(BaseModel):
         """Static adjacency (ignores traffic): node id -> neighbor ids."""
         return {nid: [n for n, _ in pairs] for nid, pairs in self._adjacency().items()}
 
-    def shortest_path(self, start: str, goal: str,
-                      edge_cost: Callable[[Edge], float] | None = None) -> list[str]:
-        """Dijkstra over edges; node ids from start to goal inclusive, cost =
-        edge_cost (default: metric Edge.length, infinite on edges touching
-        any node of a current robot's program path). Raises PathNotFound —
-        including when the only route would cross busy traffic."""
-        busy = {
-            n for r in self.robots.values()
-            if r.program is not None for n in r.program.route()
-        }
-
-        def traffic_cost(e: Edge) -> float:
+    # --- cost functions ---------------------------------------------------------
+    @staticmethod
+    def traffic_cost(busy: set[str]) -> Callable[[Edge], float]:
+        """Edge cost under traffic: infinity on edges touching busy nodes,
+        else the metric length."""
+        def cost(e: Edge) -> float:
             if e.start.id in busy or e.end.id in busy:
                 return math.inf
             return e.length
+        return cost
 
-        cost = edge_cost or traffic_cost
+    @staticmethod
+    def traffic_cost_away(position: tuple[float, float],
+                          busy: set[str]) -> Callable[[Edge], float]:
+        """Edge cost that discounts distance: the farther `e.end` is from
+        `position`, the cheaper — used to route a give-way move away from
+        the robot it clears the path for. Stays positive (Dijkstra-safe)."""
+        def cost(e: Edge) -> float:
+            if e.start.id in busy or e.end.id in busy:
+                return math.inf
+            d = math.hypot(e.end.x - position[0], e.end.y - position[1])
+            return e.length / (1.0 + d)
+        return cost
+
+    def shortest_path(self, start: str, goal: str,
+                      edge_cost: Callable[[Edge], float] | None = None,
+                      exclude_serial: str | None = None) -> list[str]:
+        """Dijkstra over edges; node ids from start to goal inclusive, cost =
+        edge_cost (default: MapGraph.traffic_cost over busy nodes — see
+        occupancy). start == goal is the stay move (cost 1 — the dispatcher
+        compiles it as a 1 s wait on the node). Raises PathNotFound —
+        including when the only route would cross busy traffic; the
+        exception then carries the blockers on the traffic-free path."""
+        if start == goal:
+            return [start]
+        busy = self.busy_nodes(exclude_serial)
+        busy.discard(start)  # the start node is where this robot stands —
+        # others' claims on it are exactly why it may need to drive out
+        cost = edge_cost or self.traffic_cost(busy)
         adj = self._adjacency()
         if start not in adj or goal not in adj:
             raise PathNotFound(f"{start!r} -> {goal!r}: node not in graph")
@@ -173,7 +225,24 @@ class MapGraph(BaseModel):
                     dist[nxt] = nd
                     prev[nxt] = cur
                     heapq.heappush(heap, (nd, nxt))
-        raise PathNotFound(f"no route {start!r} -> {goal!r}")
+        raise PathNotFound(f"no route {start!r} -> {goal!r}",
+                           self._static_blockers(start, goal, exclude_serial))
+
+    def _static_blockers(self, start: str, goal: str,
+                         exclude_serial: str | None) -> list:
+        """Robots occupying the traffic-free path: who is in the way."""
+        try:
+            static = self.shortest_path(start, goal, edge_cost=lambda e: e.length)
+        except PathNotFound:
+            return []  # not even a physical route exists
+        occ = self.occupancy(exclude_serial)
+        seen, blockers = set(), []
+        for n in static:
+            for r in occ.get(n, ()):
+                if id(r) not in seen:
+                    seen.add(id(r))
+                    blockers.append(r)
+        return blockers
 
 
 WAIT = "wait"
@@ -197,6 +266,7 @@ class Task(BaseModel):
     status: Literal["queued", "active", "done", "cancelled", "failed"] = "queued"
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     assigned_to: str | None = None
+    preferred: str | None = None  # directed order: only this robot may take it
     ref: list["Task"] = Field(default_factory=list)  # predecessors (by identity)
 
     def __lt__(self, other: "Task") -> bool:

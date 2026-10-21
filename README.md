@@ -40,17 +40,29 @@ lib/                     shared domain (pure python + pydantic, no FastAPI) —
 │                        used by BOTH the web server and the ROS2 robot nodes
 ├── models.py            MapGraph: Node/Edge (edges own their nodes; the
 │                        nodes list is derived), traffic-aware Dijkstra
-│                        (edges touching any current robot's program path
-│                        cost inf -> PathNotFound) + Task (comparable:
-│                        __lt__ = priority desc, FIFO)
+│                        (occupancy(): any robot's current node —
+│                        occupied, idle or not — plus every programmed
+│                        robot's remaining route, the driven tail freed
+│                        as it advances; edges touching those cost inf;
+│                        start == goal = the stay move; PathNotFound
+│                        carries the blockers on the traffic-free path) +
+│                        cost staticmethods: traffic_cost(busy) and
+│                        traffic_cost_away(position, busy) (distance
+│                        discount — used for give-way routing) + Task
+│                        (comparable: __lt__ = priority desc, FIFO)
 ├── rpc.py               wire protocol (VDA5050-flavoured, camelCase): Program
-│                        of flat parts — rotate/move/wait/grab/drop — and State
+│                        of flat parts — rotate/move/wait/grab/drop — State
+│                        (with the gated flag), and Confirm (dispatcher
+│                        release of a node departure)
 ├── world.py             deterministic robot-side physics: fixed dt,
 │                        non-holonomic body (forward/backward only, 1.5 m/s,
 │                        infinite accel), 160 deg/s pivot, inelastic
 │                        infinite-mass border walls (slide, never bounce)
 └── agent.py             RobotAgent: Program executor + drive policy,
-                          wait/grab/drop are timed dwells, 15 Hz State emission
+                          wait/grab/drop are timed dwells, 15 Hz State
+                          emission; node departures gated — the robot holds
+                          each node it occupies (rotates/waits may still
+                          prepare) until the dispatcher confirms it
 server/
 ├── dispatcher.py        the dispatcher, part of the web server:
 │                        metaclass=PyMemoizedSafe singleton (lib/singleton.py,
@@ -59,13 +71,19 @@ server/
 │                        comparable Tasks with lazy deletion, event-driven
 │                        assignment (on task submit or incoming idle State),
 │                        task dependencies (ref) with state inheritance,
-│                        traffic-blocked tasks re-enqueued, fleet view built
+│                        traffic-blocked tasks re-enqueued, give-way (the
+│                        nearest idle blocker on a blocked path gets a
+│                        direct order to a free adjacent node away from
+│                        the requester), fleet view built
 │                        only from incoming States (the fleet itself is the
-│                        robots dict on the MapGraph)
+│                        robots dict on the MapGraph). Confirm handshake:
+│                        free next hop -> Confirm; blocked -> flash a
+│                        recompiled route (emergency reroute); no
+│                        alternative -> the robot holds until traffic clears
 ├── transport.py         connect_broker (the one shared MQTT client) +
 │                        abstract MqttTransport: a per-robot wire over it
 │                        (<topic>/state subscription with its own callback,
-│                        <topic>/program publishing)
+│                        <topic>/program + <topic>/confirm publishing)
 ├── robot.py             Robot(MqttTransport, RobotRecord): one dispatcher-side
 │                        robot — record + wire mixin, `status` property,
 │                        remaining_route(); registered/unregistered by the
@@ -81,19 +99,23 @@ server/
 │                        (capped: 1 CPU, 128 MB RAM), started through the
 │                        podman socket; destroy -> rm -f; stats() -> pod
 │                        statistics page data; cleanup() -> graceful-exit
-│                        label sweep (containers + emptied pods, running
+│                        label sweep, all removals in parallel with a 3 s
+│                        stop grace (containers + emptied pods, running
 │                        pods — the server's own — spared)
 └── static/index.html    one-shot UI: example.html replica, AJAX 33 ms
                           (DOM refreshed ~4 Hz), orange route lines, orange
                           action nodes, robots drawn at their last reported
-                          pose (no interpolation), "stats" page: per-pod
-                          table (CPU/RAM free, uptime green / downtime
-                          orange) replacing the map area
+                          pose (no interpolation), click on a node = spawn
+                          event there (selected robot = direct order to
+                          it), "stats" page: per-pod table (CPU/RAM free,
+                          uptime green / downtime orange) replacing the
+                          map area
 robot_sim/
 ├── runtime.py           ROS-free runtime: shared world+agent + embedded MQTT
-│                        + restart checkpoint (pose/rotation/program progress,
-│                        15 Hz, container-local — a restarted container resumes
-│                        its task or idles from the last pose)
+│                        (program + confirm subscriptions) + restart
+│                        checkpoint (pose/rotation/program progress/gate,
+│                        15 Hz, container-local — a restarted container
+│                        resumes its task or idles from the last pose)
 └── node.py              rclpy shell (params, ~/pose, ~/status topics)
 deploy: Containerfile (dispatch | robot build targets), compose.yaml,
 mosquitto.conf — all at repo root
@@ -114,22 +136,27 @@ without a state counts as `offline` again.
 | `POST /api/tasks` | submit `{node, action?, duration?, priority?, ref?}` — `ref` = predecessor task ids, all `done` before this one routes (failed/cancelled inherited from them) |
 | `DELETE /api/queue/{id}` | drop a queued task |
 | `GET /api/tasks` | task history |
-| `POST /api/events/spawn` | queue a random task (random priority 0–3, ~25% with a dwell action) |
+| `POST /api/events/spawn` | queue a random task (random priority 0–3, ~25% with a dwell action); body `{node?}` targets a specific node (click-to-spawn) |
 | `POST /api/events/auto` | `{enabled}` — auto-queue random tasks (dark-factory seed) |
 | `POST /api/robots` | add robot (spawns a labelled container on a free parking node) |
+| `POST /api/robots/{serial}/goto` | direct order `{node}` for that robot — 409 when busy, or blocked with no idle blocker; idle blockers give way (ordered aside) and the order queues until the path frees, waiting for its own robot (never reassigned) |
 | `DELETE /api/robots/{serial}` | remove a robot |
 | `POST /api/robots/{serial}/orders/cancel` | cancel the robot's active order |
 
 `wait`/`grab`/`drop` actions all dwell for `duration` seconds at the node
-(the action is simulated by a timer on the robot). Action nodes are painted
-orange in the UI, the whole route is drawn as an orange polyline.
+(the action is simulated by a timer on the robot). A task whose goal is the
+robot's own node is the stay move: a 1 s wait there. Action nodes are
+painted orange in the UI, the whole route is drawn as an orange polyline.
 
 ## Intentionally out of scope (v0.1)
 
 Parallel-order arbitration beyond any-idle-robot, hard node/edge
-reservations, deadlock avoidance, WASD teleoperation, battery, persistence.
-Traffic avoidance is soft only: busy routes cost infinity in routing (the
-stuck-robot case included — an offline robot keeps its route reserved),
-a congestion-blocked task fails without retry. The mocking seams in place:
-`connect_broker` (one shared MQTT client) and `MqttTransport.publish_program`
-(the wire robots answer on).
+reservations with leases, deadlock avoidance beyond hold-and-yield, WASD
+teleoperation, battery, persistence. Traffic handling: occupancy is soft
+but enforced at every node departure — a route may not cross another
+robot's current node or remaining route (an offline robot keeps its
+reservation); a blocked assignment re-enqueues, and a robot already en
+route is gated at the occupied node and either rerouted or held until
+traffic clears. The mocking seams in place: `connect_broker` (one shared
+MQTT client) and `MqttTransport.publish_program` (the wire robots answer
+on).

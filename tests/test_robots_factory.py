@@ -75,23 +75,37 @@ def test_destroy_removes_container_and_record(calls):
 
 def _patch_podman_json(monkeypatch, ps="[]", pod="[]", stats="[]"):
     """subprocess.run fake serving canned JSON per command kind (ps / pod /
-    stats), recording commands."""
+    stats), plus a Popen fake recording the parallel removal commands."""
     calls = []
+    pops = []
 
     def fake_run(cmd, **kwargs):
         calls.append(cmd)
         out = pod if "pod" in cmd else stats if "stats" in cmd else ps
         return type("R", (), {"returncode": 0, "stdout": out, "stderr": ""})()
 
+    class FakeProc:
+        def wait(self, timeout=None):
+            return 0
+
+        def kill(self):
+            pass
+
+    def fake_popen(cmd, **kwargs):
+        pops.append(cmd)
+        return FakeProc()
+
     monkeypatch.setattr("server.robots_factory.subprocess.run", fake_run)
-    return calls
+    monkeypatch.setattr("server.robots_factory.subprocess.Popen", fake_popen)
+    return calls, pops
 
 
-def test_cleanup_removes_pods_but_spares_running_ones(monkeypatch):
-    """Graceful exit: labelled containers go, infra stays (dies with its
-    pod). An infra-only pod still reports Running, so it is judged by its
-    container count; the server's own pod (server + infra = 2) survives."""
-    calls = _patch_podman_json(monkeypatch,
+def test_cleanup_removes_pods_in_parallel_but_spares_running_ones(monkeypatch):
+    """Graceful exit: labelled containers are rm -f'd in parallel (3 s stop
+    grace), infra stays (dies with its pod). An infra-only pod still reports
+    Running, so it is judged by its container count; the server's own pod
+    (server + infra = 2) survives."""
+    calls, pops = _patch_podman_json(monkeypatch,
         ps=json.dumps([{"Id": "aaa", "Names": ["rob-1"], "IsInfra": False},
                        {"Id": "bbb", "Names": ["x-infra"], "IsInfra": True}]),
         pod=json.dumps([
@@ -100,23 +114,28 @@ def test_cleanup_removes_pods_but_spares_running_ones(monkeypatch):
             {"Name": "j_okey-dispatch", "Status": "Running",
              "Containers": ["srv", "i3"]}]))
     PodmanRobotFactory.cleanup()
-    assert ["podman", "rm", "-f", "--ignore", "aaa"] in calls
-    assert ["podman", "pod", "rm", "-f", "--ignore", "rob-pod", "stopped-pod"] in calls
-    assert not any("j_okey-dispatch" in c for c in calls)
+    assert ["podman", "rm", "-f", "-t", "3", "aaa"] in pops  # one process each
+    assert ["podman", "pod", "rm", "-f", "-t", "3", "rob-pod"] in pops
+    assert ["podman", "pod", "rm", "-f", "-t", "3", "stopped-pod"] in pops
+    assert not any("j_okey-dispatch" in c for c in pops)
+    assert not any("bbb" in c for c in pops)  # infra not rm'd directly
+    # containers go first; the pod sweep judges the aftermath
+    assert pops[0][1] == "rm" and calls[-1][1] == "pod"
 
 
 def test_cleanup_noop_without_pods(monkeypatch):
-    calls = _patch_podman_json(monkeypatch)
+    calls, pops = _patch_podman_json(monkeypatch)
     PodmanRobotFactory.cleanup()
     assert calls == [["podman", "ps", "-a", "--filter", "label=j_okey=1",
                       "--format", "json"],
                      ["podman", "pod", "ps", "--filter", "label=j_okey=1",
                       "--format", "json"]]
+    assert pops == []
 
 
 def test_stats_reports_free_cpu_ram_and_uptime(monkeypatch):
     now = time.time()
-    calls = _patch_podman_json(monkeypatch,
+    calls, _pops = _patch_podman_json(monkeypatch,
         ps=json.dumps([  # running robot, exited robot, pod infra container
             {"Id": "a1", "Names": ["rob"], "IsInfra": False, "State": "running",
              "StartedAt": now - 3665, "ExitedAt": -62135596800},

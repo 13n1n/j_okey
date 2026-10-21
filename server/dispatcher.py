@@ -11,6 +11,10 @@ failed/cancelled from them, and re-enqueue (instead of failing) while
 traffic blocks their only route. Every task ever submitted lives in the
 journal; the queue only orders what is still routable.
 
+Node departures are a confirm handshake: robots hold each node they occupy
+until released; the dispatcher confirms free hops, flashes a recompiled
+route around new blockages, or lets the robot hold until traffic clears.
+
 No persistent state: everything lives in RAM. Only robots registered via
 the API are tracked — State messages from unknown serials are ignored, so
 no ghosts survive a server restart.
@@ -22,7 +26,7 @@ import queue
 import random
 import threading
 
-from lib.models import ACTIONS, MapGraph, PathNotFound, Task
+from lib.models import ACTIONS, Edge, MapGraph, PathNotFound, Task
 from lib.rpc import Part, Program, State
 from lib.singleton import PyMemoizedSafe
 from lib.world import angle_diff
@@ -65,6 +69,10 @@ class Dispatcher(metaclass=PyMemoizedSafe):
                 return False
             if robot.task_id == self._active_task_id:
                 self._cancel_active_task()
+            for task in self.journal.values():
+                if task.preferred == serial and task.status == "queued":
+                    task.status = "cancelled"  # orphaned directed order
+                    self._propagate(task, "cancelled")
             robot.publish_program(Program(program_id="", serial_number=serial))
             robot.close()
             del self.map.robots[serial]
@@ -88,6 +96,8 @@ class Dispatcher(metaclass=PyMemoizedSafe):
                 robot.program = None
                 if task is not None and self._active_task_id == task.id:
                     self._active_task_id = None
+            if state.gated and state.program_id and robot.program is not None:
+                self._resolve_gate(robot)  # confirm-or-reroute the held node
             if not state.program_id:  # robot is idle: maybe hand it work
                 if (self.auto_events and not self.queued()
                         and self._active_task_id is None):
@@ -115,9 +125,14 @@ class Dispatcher(metaclass=PyMemoizedSafe):
             self._assign()
         return task
 
-    def spawn_random_event(self) -> Task:
+    def spawn_random_event(self, node: str | None = None) -> Task:
+        target = node
+        if target is None:  # dark factory: any free node
+            busy = self.map.busy_nodes()
+            free = [n for n in self.map.nodes if n.id not in busy]
+            target = self._rng.choice(free or self.map.nodes).id
         return self.submit_task(
-            self._rng.choice(self.map.nodes).id,
+            target,
             priority=self._rng.randint(0, 3),
             action="wait",
             duration=round(self._rng.uniform(1.0, 3.0), 1),
@@ -195,11 +210,13 @@ class Dispatcher(metaclass=PyMemoizedSafe):
     # --- compilation ---------------------------------------------------------------
     def _compile(self, task: Task, serial: str, start_node: str, heading: float) -> Program:
         """Route -> flat RPC parts: rotate + move per hop, dwell at the goal.
+        An empty route (goal == current node) is the stay move: a 1 s wait.
         shortcut: assumes unit axis-aligned edges (true for all shipped maps)."""
         parts: list[Part] = []
         heading %= 2 * math.pi
         prev = start_node
-        for node_id in self.map.shortest_path(start_node, task.node)[1:]:
+        for node_id in self.map.shortest_path(start_node, task.node,
+                                              exclude_serial=serial)[1:]:
             nxt = self.map.node(node_id)
             bearing = math.atan2(nxt.y - self.map.node(prev).y, nxt.x - self.map.node(prev).x)
             deg = math.degrees(angle_diff(bearing, heading))
@@ -208,40 +225,154 @@ class Dispatcher(metaclass=PyMemoizedSafe):
             parts.append(Part(op="move", meters=1.0, node=node_id))
             heading = bearing
             prev = node_id
+        if not parts:
+            parts.append(Part(op="wait", seconds=1.0))  # stay on the node
         if task.action in ACTIONS:
             parts.append(Part(op=task.action, seconds=task.duration))
         return Program(program_id=task.id, priority=task.priority,
                        serial_number=serial, parts=parts)
 
+    # --- confirm handshake ----------------------------------------------------------
+    def _resolve_gate(self, robot: Robot) -> None:
+        """A robot holding a node waits for us. Next hop free -> confirm the
+        departure; blocked -> flash a recompiled route (receipt resets the
+        robot's gate); no alternative -> hold (retried on every incoming
+        state, so a freed blocker releases the robot by itself)."""
+        node = robot.state.last_node_id
+        nxt = next((p.node for p in robot.program.parts[robot.state.part_index:]
+                    if p.op == "move" and p.node), None)
+        if nxt is None:
+            return  # dwell / finish at the goal: nothing to gate
+        if nxt not in self.map.busy_nodes(exclude_serial=robot.serial):
+            robot.publish_confirm(node)
+            return
+        task = self.journal.get(robot.task_id or "")
+        if task is None:
+            robot.publish_confirm(node)  # no task bookkeeping: just let it go
+            return
+        heading = robot.state.agv_position.theta if robot.state.agv_position else 0.0
+        try:
+            program = self._compile(task, robot.serial, node, heading)
+        except PathNotFound as exc:
+            self._clear_nearest_idle_blocker(exc.blockers, robot, goal=task.node)
+            return  # nowhere to go: hold; the cleared blocker releases us
+        if program.parts != robot.program.parts:
+            robot.program = program
+            robot.publish_program(program)
+
+    # --- directed orders ---------------------------------------------------------
+    def goto(self, serial: str, node_id: str) -> Task:
+        """Direct order: this robot, this node, right now (UI node click
+        with a robot selected). Raises ValueError when the robot is unknown
+        or not idle. A blocked path gives way first — idle blockers are
+        ordered aside and the request queues until the path frees; with no
+        idle blocker to clear, PathNotFound re-raises (409 at the API)."""
+        with self._lock:
+            robot = self.map.robots.get(serial)
+            if robot is None:
+                raise ValueError(f"no such robot {serial!r}")
+            if not robot.idle():
+                raise ValueError(f"robot {serial!r} is busy")
+            try:
+                return self._direct_order(robot, node_id)
+            except PathNotFound as exc:
+                if not any(r.idle() for r in exc.blockers):
+                    raise  # nobody can clear the path: genuinely stuck
+                self._clear_nearest_idle_blocker(exc.blockers, robot,
+                                                 goal=node_id)
+                task = Task(node=node_id, seq=next(self._seq),
+                            preferred=serial)  # never stolen by another robot
+                self.journal[task.id] = task
+                self._queue.put(task)
+                return task  # queued: activates once the blocker has moved
+
+    def _direct_order(self, robot: Robot, node_id: str) -> Task:
+        """Strict direct order: compile + activate, no fallback (give-way
+        internal path)."""
+        task = Task(node=node_id, seq=next(self._seq))
+        start = robot.state.last_node_id or self.map.parking_ids()[0]
+        heading = (robot.state.agv_position.theta
+                   if robot.state.agv_position else 0.0)
+        program = self._compile(task, robot.serial, start, heading)
+        self._activate(robot, task, program)
+        return task
+
+    def _activate(self, robot: Robot, task: Task, program: Program) -> None:
+        self.journal[task.id] = task
+        task.status = "active"
+        task.assigned_to = robot.serial
+        robot.program = program
+        robot.task_id = task.id
+        self._active_task_id = task.id
+        robot.publish_program(program)
+
+    def _clear_nearest_idle_blocker(self, blockers, requester: Robot,
+                                    goal: str | None = None) -> None:
+        """Give way: the nearest idle blocker on a blocked path is ordered
+        (goto) to a free adjacent node, preferring the one farthest from
+        the robot it clears the path for (and never onto that robot's
+        goal). Busy blockers keep their own tasks; failures are swallowed —
+        the next trigger retries."""
+        idle = [r for r in blockers if r is not requester and r.idle()]
+        if not idle:
+            return
+        pos = requester.state.agv_position
+        here = (pos.x, pos.y) if pos else (0.0, 0.0)
+
+        def dist(node_id: str) -> float:
+            n = self.map.node(node_id)
+            return (n.x - here[0]) ** 2 + (n.y - here[1]) ** 2
+
+        blocker = min(idle, key=lambda r: dist(r.state.last_node_id))
+        busy = self.map.busy_nodes(exclude_serial=blocker.serial)
+        if goal:
+            busy.add(goal)  # clearing the path must not occupy its endpoint
+        busy.discard(blocker.state.last_node_id)  # it stands there: may leave
+        cost = self.map.traffic_cost_away(here, busy)
+        node = self.map.node(blocker.state.last_node_id)
+        options = [(cost(Edge(start=node, end=self.map.node(nid))), nid)
+                   for nid in self.map.neighbors()[node.id] if nid not in busy]
+        if not options:
+            return  # hemmed in: hold
+        try:
+            self._direct_order(blocker, min(options)[1])
+        except PathNotFound:
+            pass  # lost the race or no free route: a later trigger retries
+
     # --- assignment ----------------------------------------------------------------
     def _assign(self) -> None:
-        """Hand queued tasks to idle robots; caller must hold the lock."""
+        """Hand queued tasks to idle robots; caller must hold the lock.
+        A directed order (task.preferred) waits for its own robot — it is
+        never handed to anyone else."""
         assigned: set[str] = set()
         parked: set[str] = set()  # unroutable this round (traffic): re-queued, skipped
         while True:
             task = self._next_task(skip=parked)
             if task is None:
                 return
-            robot = next((r for r in sorted(self.map.robots.values(),
-                                            key=lambda x: x.serial)
-                          if r.idle() and r.serial not in assigned), None)
-            if robot is None:
-                self._queue.put(task)  # nobody idle: back in the queue
-                return
+            if task.preferred:
+                robot = self.map.robots.get(task.preferred)
+                if robot is None or not robot.idle() or robot.serial in assigned:
+                    self._queue.put(task)  # its robot is not free (yet): wait
+                    parked.add(task.id)
+                    continue
+            else:
+                robot = next((r for r in sorted(self.map.robots.values(),
+                                                key=lambda x: x.serial)
+                              if r.idle() and r.serial not in assigned), None)
+                if robot is None:
+                    self._queue.put(task)  # nobody idle: back in the queue
+                    return
             start = robot.state.last_node_id or self.map.parking_ids()[0]
             heading = robot.state.agv_position.theta if robot.state.agv_position else 0.0
             try:
                 program = self._compile(task, robot.serial, start, heading)
-            except PathNotFound:
+            except PathNotFound as exc:
                 self._queue.put(task)  # busy traffic: retry on a later trigger
                 parked.add(task.id)
+                self._clear_nearest_idle_blocker(exc.blockers, robot, goal=task.node)
                 continue
-            task.status = "active"
-            task.assigned_to = robot.serial
-            robot.program = program
-            robot.task_id = task.id
-            self._active_task_id = task.id
-            robot.publish_program(program)
+            self._activate(robot, task, program)
             assigned.add(robot.serial)
 
     # --- snapshots -------------------------------------------------------------------

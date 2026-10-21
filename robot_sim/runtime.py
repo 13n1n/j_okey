@@ -13,7 +13,7 @@ from pathlib import Path
 
 from lib.agent import RobotAgent
 from lib.models import MapGraph
-from lib.rpc import Program, State
+from lib.rpc import Confirm, Program, State
 from lib.world import Body, PhysicalWorld
 
 try:
@@ -70,9 +70,13 @@ class RobotRuntime:
 
     def _on_connect(self, client, userdata, flags, reason_code, properties=None) -> None:
         client.subscribe(f"uagv/{self.serial}/program", qos=1)
+        client.subscribe(f"uagv/{self.serial}/confirm", qos=1)
 
     def _on_message(self, client, userdata, msg) -> None:
-        self.on_wire_program(msg.payload)
+        if msg.topic.endswith("/confirm"):
+            self.on_wire_confirm(msg.payload)
+        else:
+            self.on_wire_program(msg.payload)
 
     # --- wire ---------------------------------------------------------------
     def on_wire_program(self, payload: bytes | str) -> None:
@@ -83,6 +87,15 @@ class RobotRuntime:
             return  # malformed wire data must never kill the callback thread
         with self._lock:
             self.agent.receive_program(self.serial, program)
+
+    def on_wire_confirm(self, payload: bytes | str) -> None:
+        """Entry point for Confirm JSON from the broker."""
+        try:
+            confirm = Confirm.model_validate_json(payload)
+        except Exception:
+            return
+        with self._lock:
+            self.agent.on_confirm(confirm.node_id)
 
     def _publish_state(self, state: State) -> None:
         assert self._client is not None, "start() before ticking"

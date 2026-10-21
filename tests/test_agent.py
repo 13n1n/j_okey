@@ -16,9 +16,25 @@ def rig():
     states = []
     node = MAP.node("n22")
     body = world.add_body(Body(node.x, node.y))
-    agent = RobotAgent("rob", body, MAP, lambda st: states.append(st))
+
+    def sink(st):
+        states.append(st)
+        if st.gated:  # test dispatcher: confirm every held node instantly
+            agent.on_confirm(st.last_node_id)
+
+    agent = RobotAgent("rob", body, MAP, sink)
     agent.set_last_known_node("n22")
     return world, agent, states
+
+
+def _agent_at(node_id: str, sink) -> tuple[PhysicalWorld, RobotAgent]:
+    """A robot with a plain recording sink: no automatic confirm."""
+    world = PhysicalWorld(MAP.bounds)
+    node = MAP.node(node_id)
+    body = world.add_body(Body(node.x, node.y))
+    agent = RobotAgent("rob", body, MAP, sink)
+    agent.set_last_known_node(node_id)
+    return world, agent
 
 
 def program_to(route, heading0=0.0, dwell=None):
@@ -52,6 +68,47 @@ def test_state_emission_at_least_15hz(rig):
     world, agent, states = rig
     run(rig, 2.0)
     assert len(states) >= 30  # telemetry requirement: >= 15 states / second
+
+
+def test_robot_gates_at_nodes_until_confirmed():
+    states = []
+    world, agent = _agent_at("n22", states.append)
+    agent.receive_program("rob", program_to(["n22", "n23", "n24"]))
+    assert states[-1].gated  # gated on the start node at acceptance
+    for _ in range(int(1.0 / TICK)):  # no confirm: never departs
+        world.step(TICK)
+        agent.tick(TICK)
+    assert math.hypot(agent.body.x - MAP.node("n22").x,
+                      agent.body.y - MAP.node("n22").y) < 0.01
+
+    agent.on_confirm("n22")
+    for _ in range(int(3.0 / TICK)):  # one hop east
+        world.step(TICK)
+        agent.tick(TICK)
+    assert agent.last_node_id == "n23"
+    st = agent.build_state()
+    assert st.gated  # gated again on arrival
+    assert agent.checkpoint()["gate"] == "n23"  # survives a restart
+
+    agent.on_confirm("wrong-node")
+    assert agent.build_state().gated  # stale confirm ignored
+    agent.on_confirm("n23")
+    for _ in range(int(6.0 / TICK)):
+        world.step(TICK)
+        agent.tick(TICK)
+    assert agent.last_node_id == "n24"
+    assert agent.status() == "idle" and not agent.build_state().gated
+
+
+def test_gated_robot_may_still_rotate():
+    states = []
+    world, agent = _agent_at("n22", states.append)
+    agent.receive_program("rob", program_to(["n22", "n12"]))  # north: +90 deg
+    for _ in range(int(0.8 / TICK)):  # 90 deg needs 0.56 s
+        world.step(TICK)
+        agent.tick(TICK)
+    assert math.isclose(agent.body.heading, math.pi / 2, abs_tol=0.01)  # prepared
+    assert agent.body.speed == 0.0  # ...but held at the node
 
 
 def test_drives_route_and_finishes(rig):

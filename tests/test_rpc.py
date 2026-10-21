@@ -1,6 +1,10 @@
 import pytest
 
-from lib.rpc import AgvPosition, Error, Part, Program, State
+from lib.rpc import AgvPosition, Confirm, Error, Part, Program, State
+
+
+def test_confirm_wire_format():
+    assert Confirm(node_id="n23").model_dump_json(by_alias=True) == '{"nodeId":"n23"}'
 
 
 def test_camel_case_wire_format():

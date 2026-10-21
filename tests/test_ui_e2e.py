@@ -5,6 +5,10 @@ import threading
 
 import pytest
 
+from lib.rpc import AgvPosition, State
+from server.api import MAP
+from server.dispatcher import Dispatcher
+
 pytest.importorskip("playwright.sync_api")
 from playwright.sync_api import sync_playwright  # noqa: E402
 
@@ -80,6 +84,30 @@ def test_ui_full_pipeline(base_url):
         # selection works
         page.click("#fleet-tbody tr:first-child td")
         assert "name:" in page.inner_text("#inspector-content")
+
+        # free the robot: fake robots never drive, so feed the completion
+        # state a real one would send (same process -> same dispatcher)
+        snap = page.evaluate("() => fetch('/api/state').then(r => r.json())")
+        serial, here = snap["robots"][0]["serial"], snap["robots"][0]["lastNodeId"]
+        n = MAP.node(here)
+        Dispatcher(MAP.name, map_graph=MAP)._on_state(serial, State(
+            serial_number=serial, program_id="", last_node_id=here,
+            agv_position=AgvPosition(x=n.x, y=n.y, theta=0.0)))
+
+        # directed order: with the robot selected, clicking node n00 sends
+        # that robot there (click-to-spawn without selection is api-covered)
+        canvas = page.locator("#map-canvas").bounding_box()
+        pt = page.evaluate("() => window.renderer.toCanvas(0.5, 4.5)")  # n00
+        page.mouse.click(canvas["x"] + pt["px"], canvas["y"] + pt["py"])
+        page.wait_for_function(
+            "() => fetch('/api/state').then(r => r.json())"
+            ".then(d => d.robots.some(x => x.goal === 'n00'))", timeout=10000)
+
+        # empty canvas click clears the selection
+        page.mouse.click(canvas["x"] + canvas["width"] - 5, 5)
+        page.wait_for_function(
+            "() => document.getElementById('inspector-content').textContent"
+            ".includes('No robot selected')", timeout=5000)
 
         # pause events toggles active class via real API roundtrip
         page.click("#pause-events-btn")

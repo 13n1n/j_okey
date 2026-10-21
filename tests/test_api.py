@@ -31,6 +31,40 @@ def test_stats_lists_pods(client):
     assert rows[0]["uptime"].endswith("s")
 
 
+def test_spawn_on_node(client):
+    r = client.post("/api/events/spawn", json={"node": "n00"})
+    assert r.status_code == 201 and r.json()["node"] == "n00"
+    assert client.post("/api/events/spawn", json={"node": "nope"}).status_code == 422
+
+
+def test_goto_direct_order(client):
+    client.post("/api/robots")
+    robot = client.get("/api/state").json()["robots"][0]
+    r = client.post(f"/api/robots/{robot['serial']}/goto", json={"node": "n00"})
+    assert r.status_code == 201 and r.json()["assigned_to"] == robot["serial"]
+    goal = next(x for x in client.get("/api/state").json()["robots"]
+                if x["serial"] == robot["serial"])
+    assert goal["goal"] == "n00"
+    assert client.post(f"/api/robots/{robot['serial']}/goto",
+                       json={"node": "n01"}).status_code == 409  # busy
+    assert client.post("/api/robots/ghost/goto", json={"node": "n00"}).status_code == 404
+    assert client.post(f"/api/robots/{robot['serial']}/goto",
+                       json={"node": "nope"}).status_code == 422
+
+
+def test_goto_give_way_over_idle_blocker(client):
+    client.post("/api/robots")
+    client.post("/api/robots")
+    snap = client.get("/api/state").json()["robots"]
+    me, blocker = snap[0], snap[1]  # both idle on their parking nodes
+    r = client.post(f"/api/robots/{me['serial']}/goto",
+                    json={"node": blocker["lastNodeId"]})
+    assert r.status_code == 201 and r.json()["status"] == "queued"
+    after = client.get("/api/state").json()["robots"]
+    moved = next(x for x in after if x["serial"] == blocker["serial"])
+    assert moved["programId"] != "-"  # idle blocker was ordered aside
+
+
 def test_shutdown_runs_graceful_cleanup():
     from _pytest.monkeypatch import MonkeyPatch
     from fastapi.testclient import TestClient

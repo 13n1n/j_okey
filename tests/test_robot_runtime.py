@@ -49,15 +49,39 @@ def program_json():
     ]).model_dump_json(by_alias=True, exclude_none=True)
 
 
+def run(rt: RobotRuntime, seconds: float) -> None:
+    """Tick, confirming every held node — a dispatcher that always says go."""
+    for _ in range(int(round(seconds / TICK))):
+        rt.tick(TICK)
+        if rt.agent._gate:
+            rt.on_wire_confirm(json.dumps({"nodeId": rt.agent._gate}))
+
+
 def test_program_roundtrip_through_runtime(rig):
     rt, client = rig
     rt.on_wire_program(program_json())
-    for _ in range(int(10 / TICK)):
-        rt.tick(TICK)
+    run(rt, 10.0)
     states = [json.loads(p) for t, p in client.published if t == "uagv/rob-1/state"]
     assert states, "no state ever published"
     assert states[-1]["programId"] == ""  # program finished
     assert states[-1]["lastNodeId"] == "n23"
+
+
+def test_on_wire_confirm_releases_gate(rig):
+    rt, client = rig
+    rt.on_wire_program(program_json())
+    rt.tick(TICK)
+    assert rt.agent._gate == "n22"  # gated at the start node
+    rt.on_wire_confirm(json.dumps({"nodeId": "n22"}))
+    assert rt.agent._gate is None
+
+
+def test_malformed_confirm_ignored(rig):
+    rt, client = rig
+    rt.on_wire_program(program_json())
+    rt.tick(TICK)
+    rt.on_wire_confirm('{"nodeId": 42}')
+    assert rt.agent._gate == "n22"  # rotten payload changed nothing
 
 
 def test_malformed_payload_ignored(rig):
@@ -90,8 +114,7 @@ def test_restart_resumes_program_from_last_pose(tmp_path):
         Part(op="move", meters=1.0, node="n12"),
         Part(op="grab", seconds=0.5),
     ]).model_dump_json(by_alias=True, exclude_none=True))
-    for _ in range(int(0.3 / TICK)):  # stop mid-pivot
-        rt.tick(TICK)
+    run(rt, 0.3)  # stop mid-pivot (gated at n22 all along)
     last = [json.loads(p) for t, p in rt_client.published
             if t == "uagv/rob-1/state"][-1]  # checkpoint = last emitted state
     assert last["programId"] == "t9"
@@ -102,8 +125,7 @@ def test_restart_resumes_program_from_last_pose(tmp_path):
     assert resumed["programId"] == "t9"  # same task
     assert resumed["agvPosition"] == last["agvPosition"]  # exact pose + rotation
     assert resumed["partIndex"] == last["partIndex"]
-    for _ in range(int(10 / TICK)):
-        rt2.tick(TICK)
+    run(rt2, 10.0)
     done = json.loads(rt2.status_json())
     assert done["programId"] == "" and done["lastNodeId"] == "n12"  # finished the job
 

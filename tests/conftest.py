@@ -73,7 +73,8 @@ def install_fake_robots(mp):
         robot = d.map.robots.get(self.serial)
         if robot is not None:  # robot gets the program, echoes acceptance/cancel
             d._on_state(self.serial, robot.state.model_copy(
-                update={"program_id": program.program_id}))
+                update={"program_id": program.program_id, "gated": False,
+                        "part_index": 0}))
 
     mp.setattr(MqttTransport, "publish_program", echo)
     mp.setattr(api_mod, "PodmanRobotFactory", FakeRobotFactory)

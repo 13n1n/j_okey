@@ -4,6 +4,10 @@ Program: RPC-style flat execution plan — rotate, move forward, wait/grab/drop.
 grab and drop are simulated by the robot as timed dwells. An empty parts
 list cancels whatever the robot is doing.
 
+Confirm: dispatcher -> robot release of a node departure — after occupying
+a node (or accepting a program) the robot holds, may still prepare
+(rotate/wait), and drives on only once confirmed.
+
 State: telemetry flowing back to the dispatcher.
 """
 from typing import Literal
@@ -50,6 +54,10 @@ class Program(WireModel):
         return None
 
 
+class Confirm(WireModel):
+    node_id: str  # the node the robot occupies; stale confirms are ignored
+
+
 class AgvPosition(WireModel):
     x: float
     y: float
@@ -72,4 +80,5 @@ class State(WireModel):
     agv_position: AgvPosition | None = None
     driving: bool = False
     waiting: bool = False  # a wait/grab/drop dwell is running
+    gated: bool = False  # holding at last_node_id until a dispatcher confirm
     errors: list[Error] = Field(default_factory=list)

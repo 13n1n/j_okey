@@ -4,6 +4,10 @@ Consumes a Program (flat parts: rotate / move / wait / grab / drop), steers
 its physical Body via motion setpoints only (the world owns motion, walls
 and the 160 deg/s pivot), and emits State at 15 Hz. grab and drop are timed
 dwells. Works identically inside the local sim and the ROS2 node.
+
+Node departures are gated: on accepting a program and on occupying a node
+the robot holds (rotate/wait parts may still prepare) until the dispatcher
+confirms the node it stands on.
 """
 import math
 from collections.abc import Callable
@@ -40,16 +44,20 @@ class RobotAgent:
         self._grind_time = 0.0
         self._state_timer = 0.0
         self._last_known_node = ""
+        self._gate: str | None = None  # node held until dispatcher confirm
 
     # --- program intake -------------------------------------------------------
     def receive_program(self, serial: str, program: Program) -> None:
         self._reset()
         if program.parts:  # empty parts = cancel
             self._program = program
+            self._gate = self._last_known_node or None  # departure needs confirm
         self._sink(self.build_state())  # report acceptance/cancellation immediately
 
-    def cancel(self) -> None:
-        self._reset()
+    def on_confirm(self, node_id: str) -> None:
+        """Dispatcher released the gate for `node_id`; stale ids ignored."""
+        if self._gate == node_id:
+            self._gate = None
 
     def _reset(self) -> None:
         self._program = None
@@ -59,6 +67,7 @@ class RobotAgent:
         self._dwell = 0.0
         self._errors = []
         self._grind_time = 0.0
+        self._gate = None
 
     # --- simulation ----------------------------------------------------------
     def tick(self, dt: float) -> None:
@@ -107,6 +116,10 @@ class RobotAgent:
 
     def _tick_move(self, dt: float) -> bool:
         part = self._program.parts[self._part_index]  # type: ignore[union-attr]
+        if self._gate is not None:  # holding a node: prepare only, no driving
+            self.body.command(0.0, self.body.heading)
+            self._track_grind(0.0)
+            return False
         if part.node:
             try:
                 n = self.map.node(part.node)
@@ -125,6 +138,7 @@ class RobotAgent:
                 self.body.x, self.body.y = n.x, n.y
                 self.body.v = self.body.desired_v = 0.0
                 self._last_known_node = part.node
+                self._gate = part.node  # occupied: wait for dispatcher confirm
             self._blind_left = None
             self._advance()
             return True
@@ -137,6 +151,7 @@ class RobotAgent:
         self._part_index += 1
         if self._part_index >= len(self._program.parts):
             self._program = None
+            self._gate = None  # nothing left to gate
             self.body.command(0.0, self.body.heading)
 
     # --- wall grind ------------------------------------------------------------
@@ -182,6 +197,7 @@ class RobotAgent:
             "blindLeft": self._blind_left,
             "dwell": self._dwell,
             "lastNode": self._last_known_node,
+            "gate": self._gate,
         }
 
     def restore(self, checkpoint: dict) -> None:
@@ -193,6 +209,7 @@ class RobotAgent:
         self._blind_left = checkpoint.get("blindLeft")
         self._dwell = checkpoint.get("dwell", 0.0)
         self._last_known_node = checkpoint.get("lastNode", "")
+        self._gate = checkpoint.get("gate")
 
     def build_state(self) -> State:
         return State(
@@ -205,6 +222,7 @@ class RobotAgent:
                 theta=round(self.body.heading, 4)),
             driving=(self._program is not None and self._dwell <= 0.0),
             waiting=self._dwell > 0.0,
+            gated=self._gate is not None,
             errors=[e.model_copy() for e in self._errors],
         )
 

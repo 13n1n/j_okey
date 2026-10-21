@@ -432,6 +432,14 @@
                 }
                 return found;
             }
+
+            getNodeAt(mouseX, mouseY) {
+                for (const node of state.map.nodes) {
+                    const { px, py } = this.toCanvas(node.x, node.y);
+                    if (Utils.dist(mouseX, mouseY, px, py) <= 16) return node;
+                }
+                return null;
+            }
         }
 
         /**
@@ -538,10 +546,21 @@
                 document.getElementById('stats-view-btn').addEventListener('click', () => this.setView('stats'));
                 this.renderer.canvas.addEventListener('click', (e) => {
                     const rect = this.renderer.canvas.getBoundingClientRect();
-                    const hit = this.renderer.getRobotAt(e.clientX - rect.left, e.clientY - rect.top);
-                    state.selected = hit ? hit.serial : null;
-                    this.updateTable();
-                    this.updateInspector();
+                    const x = e.clientX - rect.left, y = e.clientY - rect.top;
+                    const hit = this.renderer.getRobotAt(x, y);  // robots first:
+                    if (hit) return this.select(hit.serial);      // occupied node = select
+                    const node = this.renderer.getNodeAt(x, y);
+                    if (node) {  // click-to-spawn; selected robot -> direct order
+                        if (state.selected) {
+                            Backend.post(`/api/robots/${encodeURIComponent(state.selected)}/goto`,
+                                { node: node.id }).catch(() => {});  // 409 busy: silent
+                        } else {
+                            Backend.post('/api/events/spawn', { node: node.id })
+                                .catch(() => {});
+                        }
+                        return;
+                    }
+                    this.select(null);  // empty canvas clears the selection
                 });
             }
 
@@ -620,6 +639,7 @@
 
         window.addEventListener('load', async () => {
             const renderer = new CanvasRenderer('map-canvas');
+            window.renderer = renderer;  // exposed for e2e tests / debugging
             const app = new App(renderer);
             await app.init().catch(err => console.error('init failed', err));
         });

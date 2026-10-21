@@ -51,6 +51,8 @@ class Robot(MqttTransport, RobotRecord):
         st = self.state
         if st.errors:
             return "error"
+        if st.gated and st.program_id:
+            return "waiting"  # holding a node until the dispatcher confirms
         if st.waiting:
             return "waiting"
         if st.program_id:

@@ -1,10 +1,12 @@
 from types import SimpleNamespace
 
+import math
+
 import pytest
 from pydantic import ValidationError
 
 from lib.models import Edge, MapGraph, Node, PathNotFound
-from lib.rpc import Part, Program
+from lib.rpc import Part, Program, State
 
 RAW = {
     "name": "tiny",
@@ -105,10 +107,14 @@ def test_edge_cost_hook_detours(map_graph):
 
 
 def _robot_with_route(map_graph: MapGraph, *nodes: str) -> None:
-    """Fleet stub: a robot whose program drives through `nodes`."""
-    map_graph.robots["r-busy"] = SimpleNamespace(program=Program(
-        program_id="p1", serial_number="r-busy",
-        parts=[Part(op="move", meters=1.0, node=n) for n in nodes]))
+    """Fleet stub: a robot whose program drives through `nodes`, currently
+    standing on the first of them."""
+    map_graph.robots["r-busy"] = SimpleNamespace(
+        serial="r-busy",
+        program=Program(program_id="p1", serial_number="r-busy",
+                        parts=[Part(op="move", meters=1.0, node=n) for n in nodes]),
+        state=State(serial_number="r-busy",
+                    last_node_id=nodes[0] if nodes else ""))
 
 
 def test_busy_route_detours(map_graph):
@@ -135,6 +141,65 @@ def test_busy_goal_raises(map_graph):
         map_graph.shortest_path("n00", "n24")
 
 
-def test_idle_robots_and_empty_fleet_block_nothing(map_graph):
-    map_graph.robots["r-idle"] = SimpleNamespace(program=None)
+def test_idle_robot_blocks_only_its_node(map_graph):
+    map_graph.robots["r-idle"] = SimpleNamespace(
+        serial="r-idle", program=None,
+        state=State(serial_number="r-idle", last_node_id="n23"))
+    detour = map_graph.shortest_path("n22", "n24")
+    assert detour[0] == "n22" and detour[-1] == "n24"
+    assert "n23" not in detour  # occupied node: paths must not pass through it
+
+
+def test_empty_fleet_blocks_nothing(map_graph):
     assert map_graph.shortest_path("n22", "n24") == ["n22", "n23", "n24"]
+
+
+def test_driven_tail_released_as_robot_advances(map_graph):
+    # n22 -> n23 -> n24 -> n25, the robot already reached n24
+    _robot_with_route(map_graph, "n23", "n24", "n25")
+    map_graph.robots["r-busy"].state = State(
+        serial_number="r-busy", last_node_id="n24")
+    assert map_graph.shortest_path("n21", "n22")[-1] == "n22"  # n22, n23 freed
+    assert "n23" not in map_graph.busy_nodes()
+    assert map_graph.busy_nodes() >= {"n24", "n25"}  # ahead stays reserved
+
+
+def test_own_reservation_ignored(map_graph):
+    _robot_with_route(map_graph, "n23")  # the robot asking for the route
+    path = map_graph.shortest_path("n22", "n24", exclude_serial="r-busy")
+    assert path == ["n22", "n23", "n24"]
+
+
+def test_stay_on_node_is_a_valid_path(map_graph):
+    assert map_graph.shortest_path("n22", "n22") == ["n22"]
+
+
+def test_path_not_found_carries_blockers(map_graph):
+    _robot_with_route(map_graph, "n25")  # gateway held by one robot
+    with pytest.raises(PathNotFound) as ei:
+        map_graph.shortest_path("n22", "n26")
+    assert [r.serial for r in ei.value.blockers] == ["r-busy"]
+
+
+def test_path_not_found_without_physical_route_has_no_blockers(map_graph):
+    with pytest.raises(PathNotFound) as ei:
+        map_graph.shortest_path("n00", "not-a-node")
+    assert ei.value.blockers == []
+
+
+def _edge(a: tuple[float, float], b: tuple[float, float]) -> Edge:
+    return Edge(start=Node(id="a", x=a[0], y=a[1]), end=Node(id="b", x=b[0], y=b[1]))
+
+
+def test_traffic_cost_busy_infinite_length_otherwise():
+    assert MapGraph.traffic_cost({"b"})(_edge((0.0, 0.0), (3.0, 4.0))) == math.inf
+    assert MapGraph.traffic_cost(set())(_edge((0.0, 0.0), (3.0, 4.0))) == 5.0
+
+
+def test_traffic_cost_away_discounts_distance():
+    cost = MapGraph.traffic_cost_away((0.0, 0.0), set())
+    near = cost(_edge((0.0, 0.0), (1.0, 0.0)))   # length 1, ends 1 m away
+    far = cost(_edge((8.0, 0.0), (9.0, 0.0)))    # length 1, ends 9 m away
+    assert 0.0 < far < near  # farther from the position = cheaper
+    blocked = MapGraph.traffic_cost_away((0.0, 0.0), {"b"})
+    assert blocked(_edge((0.0, 0.0), (1.0, 0.0))) == math.inf

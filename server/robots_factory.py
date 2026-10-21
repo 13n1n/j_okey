@@ -108,17 +108,31 @@ class PodmanRobotFactory:
     @classmethod
     def cleanup(cls) -> None:
         """Graceful exit: remove every spawned robot container/pod (label
-        sweep, so orphans from a crashed server go too). An infra-only pod
-        still reports Running, so pods are judged by their container count:
-        <= 1 (or not Running) = an emptied shell -> removed; the server's
-        own compose pod still holds the server -> spared."""
+        sweep, so orphans from a crashed server go too) — all in parallel,
+        3 s stop grace each, so the whole sweep fits compose's shutdown
+        budget. An infra-only pod still reports Running, so pods are judged
+        by their container count: <= 1 (or not Running) = an emptied shell
+        -> removed; the server's own compose pod still holds the server ->
+        spared."""
         base = cls._podman()
         ids = [r["Id"] for r in cls._labelled()]
         if ids:
-            _run(base + ["rm", "-f", "--ignore", *ids])
+            cls._rm_parallel([base + ["rm", "-f", "-t", "3", i] for i in ids])
         pods = _run(base + ["pod", "ps", "--filter", f"label={LABEL}",
                             "--format", "json"])
         dead = [p["Name"] for p in json.loads(pods or "[]")
                 if p.get("Status") != "Running" or len(p.get("Containers", [])) <= 1]
         if dead:
-            _run(base + ["pod", "rm", "-f", "--ignore", *dead])
+            cls._rm_parallel([base + ["pod", "rm", "-f", "-t", "3", n] for n in dead])
+
+    @staticmethod
+    def _rm_parallel(cmds: list[list[str]]) -> None:
+        """shortcut: parallel best-effort removal; failures are ignored —
+        shutdown must always complete."""
+        procs = [subprocess.Popen(cmd, stdout=subprocess.DEVNULL,
+                                  stderr=subprocess.DEVNULL) for cmd in cmds]
+        for p in procs:
+            try:
+                p.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                p.kill()
