@@ -50,7 +50,7 @@ def install_fake_robots(mp):
     mp.setattr("server.dispatcher.connect_broker", lambda *a, **k: Mock())
 
     def echo(self, program):
-        d = api_mod.dispatcher()
+        d = Dispatcher(api_mod.MAP.name, map_graph=api_mod.MAP)
         robot = d.map.robots.get(self.serial)
         if robot is not None:  # robot gets the program, echoes acceptance/cancel
             d._on_state(self.serial, robot.state.model_copy(

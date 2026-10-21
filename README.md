@@ -36,9 +36,10 @@ uv run pytest
 lib/                     shared domain (pure python + pydantic, no FastAPI) —
 │                        used by BOTH the web server and the ROS2 robot nodes
 ├── models.py            MapGraph: Node/Edge (edges own their nodes; the
-│                        nodes list is derived), obstacles (blocked nodes
-│                        are never entered) + Dijkstra shortest_path,
-│                        Task (comparable: __lt__ = priority desc, FIFO)
+│                        nodes list is derived), traffic-aware Dijkstra
+│                        (edges touching any current robot's program path
+│                        cost inf -> PathNotFound) + Task (comparable:
+│                        __lt__ = priority desc, FIFO)
 ├── rpc.py               wire protocol (VDA5050-flavoured, camelCase): Program
 │                        of flat parts — rotate/move/wait/grab/drop — and State
 ├── world.py             deterministic robot-side physics: fixed dt,
@@ -49,12 +50,15 @@ lib/                     shared domain (pure python + pydantic, no FastAPI) —
                          wait/grab/drop are timed dwells, 5 Hz State emission
 server/
 ├── dispatcher.py        the dispatcher, part of the web server:
-│                        metaclass=PyMemoized singleton (keyed on name),
-│                        queue.PriorityQueue of comparable Tasks with lazy
-│                         deletion, event-driven assignment (on task submit
-│                         or incoming idle State), fleet view built only
-│                         from incoming States (the fleet itself is the
-│                         robots dict on the MapGraph)
+│                        metaclass=PyMemoizedSafe singleton (lib/singleton.py,
+│                        thread-safe memoization keyed on name),
+│                        journal of every task + queue.PriorityQueue of
+│                        comparable Tasks with lazy deletion, event-driven
+│                        assignment (on task submit or incoming idle State),
+│                        task dependencies (ref) with state inheritance,
+│                        traffic-blocked tasks re-enqueued, fleet view built
+│                        only from incoming States (the fleet itself is the
+│                        robots dict on the MapGraph)
 ├── transport.py         connect_broker (the one shared MQTT client) +
 │                        abstract MqttTransport: a per-robot wire over it
 │                        (<topic>/state subscription with its own callback,
@@ -93,7 +97,7 @@ without a state counts as `offline` again.
 | `GET /api/map` | warehouse graph (nodes, edges, bounds) |
 | `GET /api/state` | fleet snapshot: robots, routes, action nodes, queue count |
 | `GET /api/queue` | queued tasks in dispatch order |
-| `POST /api/tasks` | submit `{node, action?, duration?, priority?}` (flat, one goal node) |
+| `POST /api/tasks` | submit `{node, action?, duration?, priority?, ref?}` — `ref` = predecessor task ids, all `done` before this one routes (failed/cancelled inherited from them) |
 | `DELETE /api/queue/{id}` | drop a queued task |
 | `GET /api/tasks` | task history |
 | `POST /api/events/spawn` | queue a random task (random priority 0–3, ~25% with a dwell action) |
@@ -108,7 +112,10 @@ orange in the UI, the whole route is drawn as an orange polyline.
 
 ## Intentionally out of scope (v0.1)
 
-Parallel-order arbitration beyond any-idle-robot, node/edge reservations,
-deadlock avoidance, WASD teleoperation, battery, persistence. The mocking
-seams in place: `connect_broker` (one shared MQTT client) and
-`MqttTransport.publish_program` (the wire robots answer on).
+Parallel-order arbitration beyond any-idle-robot, hard node/edge
+reservations, deadlock avoidance, WASD teleoperation, battery, persistence.
+Traffic avoidance is soft only: busy routes cost infinity in routing (the
+stuck-robot case included — an offline robot keeps its route reserved),
+a congestion-blocked task fails without retry. The mocking seams in place:
+`connect_broker` (one shared MQTT client) and `MqttTransport.publish_program`
+(the wire robots answer on).

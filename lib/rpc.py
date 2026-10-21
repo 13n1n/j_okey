@@ -6,8 +6,6 @@ list cancels whatever the robot is doing.
 
 State: telemetry flowing back to the dispatcher.
 """
-from __future__ import annotations
-
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field

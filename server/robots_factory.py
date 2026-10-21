@@ -5,8 +5,6 @@ PodmanRobotFactory: one rootless-podman container per robot (the ROS2 node
 with the embedded MQTT client), started directly through the podman socket
 mounted into the server container; destroy -> podman rm -f.
 """
-from __future__ import annotations
-
 import os
 import subprocess
 

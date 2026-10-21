@@ -77,6 +77,32 @@ def test_singleton_metaclass_memoizes_on_name():
     assert d1 is not d3
 
 
+def test_singleton_construction_is_thread_safe(monkeypatch):
+    import threading
+    from unittest.mock import Mock
+
+    constructions = []
+
+    def fake_broker(*a, **k):
+        constructions.append(1)
+        return Mock()
+
+    monkeypatch.setattr("server.dispatcher.connect_broker", fake_broker)
+    name = f"thr-{uuid.uuid4().hex[:6]}"
+    made = []
+
+    def construct():
+        made.append(Dispatcher(name, map_graph=MapGraph.load("map/normal.json")))
+
+    threads = [threading.Thread(target=construct) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert all(d is made[0] for d in made)  # one instance for all threads
+    assert constructions == [1]  # exactly one cold construction
+
+
 def test_ghost_states_ignored():
     d = make_dispatcher()
     d._on_state("unknown-robot", State(serial_number="unknown-robot"))
@@ -135,7 +161,8 @@ def test_assigns_to_any_idle_robot():
     add_robot(d, "r2", "n26")
     t1 = d.submit_task("n00")
     report(d, "r1", program_id=t1.id)  # r1 echoes acceptance -> busy
-    t2 = d.submit_task("n01")
+    # n36 is off r1's route whichever of the two tied 4-hop paths it took
+    t2 = d.submit_task("n36")
     report(d, "r2", program_id=t2.id)  # r2 echoes acceptance -> busy
     assert t1.assigned_to == "r1" and t2.assigned_to == "r2"
     assert all(r["programId"] != "-" for r in d.snapshot()["robots"])
@@ -165,6 +192,78 @@ def test_no_reassignment_before_acceptance():
     report(d, "r1", program_id=t1.id)  # acceptance
     report(d, "r1", program_id="", node_id="n00")  # real completion -> t2 chains to r1
     assert t1.status == "done" and t2.status == "active"
+
+
+def test_blocked_task_reenqueues_until_traffic_clears():
+    d = make_dispatcher()
+    add_robot(d, "r1", "n24")
+    keep = d.submit_task("n26")  # r1's route [n24, n25, n26] owns the gateway n25
+    assert keep.status == "active"
+    add_robot(d, "r2", "n22")
+    blocked = d.submit_task("n26")  # only access is through busy n25
+    assert blocked.status == "queued"  # re-enqueued, not failed
+    assert d.map.robots["r2"].task_id is None
+    report(d, "r1", program_id=keep.id)
+    report(d, "r1", program_id="", node_id="n26")  # gateway freed
+    assert blocked.status == "active"  # retried on the completion trigger
+
+
+def test_dependency_gates_routing():
+    d = make_dispatcher()
+    add_robot(d, "r1", "n22")
+    t1 = d.submit_task("n00")
+    t2 = d.submit_task("n01", ref=[t1.id])  # n01 is on t1's route, so wait for done
+    assert t2.ref[0] is t1  # live object, not a copy
+    assert t1.status == "active" and t2.status == "queued"
+    report(d, "r1", program_id=t1.id)
+    report(d, "r1", program_id="", node_id="n00")
+    assert t1.status == "done" and t2.status == "active"  # dep done -> routes
+
+
+def test_unready_high_priority_does_not_block_ready_low():
+    d = make_dispatcher()
+    add_robot(d, "r1", "n22")
+    t1 = d.submit_task("n00")  # r1 busy with it (task_id set: not idle)
+    high = d.submit_task("n26", priority=9, ref=[t1.id])
+    add_robot(d, "r2", "n24")  # a second, idle robot
+    low = d.submit_task("n36", priority=0)
+    assert high.status == "queued" and low.status == "active"
+
+
+def test_unknown_dependency_rejected():
+    d = make_dispatcher()
+    with pytest.raises(ValueError, match="unknown dependency"):
+        d.submit_task("n00", ref=["ghost"])
+
+
+def test_journal_contains_all_tasks():
+    d = make_dispatcher()
+    t1 = d.submit_task("n00")
+    t2 = d.submit_task("n01")
+    assert d.remove_queued(t2.id) is True
+    assert set(d.journal) == {t1.id, t2.id}  # queued + cancelled alike
+    assert [t.id for t in d.task_history()] == [t1.id, t2.id]
+
+
+def test_cancelled_task_cancels_dependents():
+    d = make_dispatcher()
+    t1 = d.submit_task("n00")
+    t2 = d.submit_task("n01", ref=[t1.id])
+    t3 = d.submit_task("n02", ref=[t2.id])
+    lone = d.submit_task("n03")
+    assert d.remove_queued(t1.id) is True
+    assert t2.status == "cancelled" and t3.status == "cancelled"  # inherited
+    assert lone.status == "queued"  # unrelated task untouched
+    assert d.queued() == [lone]
+
+
+def test_failed_task_fails_dependents():
+    d = make_dispatcher()
+    t1 = d.submit_task("n00")
+    t2 = d.submit_task("n01", ref=[t1.id])
+    t1.status = "failed"  # no failure source exists yet; drive the mechanism
+    d._propagate(t1, "failed")
+    assert t2.status == "failed"
 
 
 def test_priority_pick_first():

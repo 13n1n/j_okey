@@ -2,7 +2,7 @@
 name = "j-okey"
 version = "0.1.0"
 description = "Warehouse robot fleet dispatcher: FastAPI + VDA5050-style MQTT; robots are ROS 2 Jazzy containers"
-requires-python = ">=3.12"
+requires-python = ">=3.14"
 dependencies = [
     "fastapi>=0.115",
     "uvicorn[standard]>=0.30",

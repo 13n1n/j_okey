@@ -8,8 +8,6 @@ ROS topics (ecosystem compliance / inspection): ~/pose (PoseStamped),
 VDA5050-style RPC transport runs on MQTT: uagv/<name>/program in,
 uagv/<name>/state out.
 """
-from __future__ import annotations
-
 import math
 import re
 import sys

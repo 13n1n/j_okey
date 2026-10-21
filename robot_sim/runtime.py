@@ -6,8 +6,6 @@ on uagv/<serial>/order, states leave on uagv/<serial>/state. Pose and
 program progress are checkpointed (5 Hz) so a container restart resumes
 mid-task from the last position and rotation.
 """
-from __future__ import annotations
-
 import json
 import threading
 import time

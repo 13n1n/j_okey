@@ -1,7 +1,10 @@
+from types import SimpleNamespace
+
 import pytest
 from pydantic import ValidationError
 
 from lib.models import Edge, MapGraph, Node, PathNotFound
+from lib.rpc import Part, Program
 
 RAW = {
     "name": "tiny",
@@ -101,37 +104,37 @@ def test_edge_cost_hook_detours(map_graph):
     assert "n01" not in path
 
 
-def test_blocked_node_reroutes_and_unblocks(map_graph):
-    direct = map_graph.shortest_path("n00", "n02")
-    assert direct == ["n00", "n01", "n02"]
-    map_graph.block("n01")
-    assert map_graph.obstacles() == {"n01"}
-    detour = map_graph.shortest_path("n00", "n02")
-    assert detour[0] == "n00" and detour[-1] == "n02"
-    assert "n01" not in detour and len(detour) > len(direct)
-    map_graph.unblock("n01")
-    assert map_graph.obstacles() == set()
-    assert map_graph.shortest_path("n00", "n02") == direct
+def _robot_with_route(map_graph: MapGraph, *nodes: str) -> None:
+    """Fleet stub: a robot whose program drives through `nodes`."""
+    map_graph.robots["r-busy"] = SimpleNamespace(program=Program(
+        program_id="p1", serial_number="r-busy",
+        parts=[Part(op="move", meters=1.0, node=n) for n in nodes]))
 
 
-def test_blocked_goal_raises(map_graph):
-    map_graph.block("n02")
-    try:
-        with pytest.raises(PathNotFound):
-            map_graph.shortest_path("n00", "n02")
-    finally:
-        map_graph.unblock("n02")
+def test_busy_route_detours(map_graph):
+    direct = map_graph.shortest_path("n22", "n24")
+    assert direct == ["n22", "n23", "n24"]
+    _robot_with_route(map_graph, "n23")
+    detour = map_graph.shortest_path("n22", "n24")
+    assert detour[0] == "n22" and detour[-1] == "n24"
+    assert "n23" not in detour and len(detour) > len(direct)
+    for a, b in zip(detour, detour[1:]):  # still a real path
+        assert b in map_graph.neighbors()[a]
 
 
-def test_blocked_start_still_routes(map_graph):
-    # a robot standing on a freshly blocked node must still get a path out
-    map_graph.block("n00")
-    try:
-        assert map_graph.shortest_path("n00", "n02")[0] == "n00"
-    finally:
-        map_graph.unblock("n00")
+def test_busy_gateway_makes_route_infinite(map_graph):
+    # n25 is the only gateway to the right arm of the map
+    _robot_with_route(map_graph, "n25")
+    with pytest.raises(PathNotFound):
+        map_graph.shortest_path("n22", "n26")
 
 
-def test_block_unknown_node_raises(map_graph):
-    with pytest.raises(KeyError):
-        map_graph.block("nope")
+def test_busy_goal_raises(map_graph):
+    _robot_with_route(map_graph, "n22", "n23", "n24")
+    with pytest.raises(PathNotFound):
+        map_graph.shortest_path("n00", "n24")
+
+
+def test_idle_robots_and_empty_fleet_block_nothing(map_graph):
+    map_graph.robots["r-idle"] = SimpleNamespace(program=None)
+    assert map_graph.shortest_path("n22", "n24") == ["n22", "n23", "n24"]

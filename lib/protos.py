@@ -1,6 +1,4 @@
 """Structural types for objects lib cannot import (server.Robot et al.)."""
-from __future__ import annotations
-
 from typing import Protocol, runtime_checkable
 
 from lib.rpc import Program, State

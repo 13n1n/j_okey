@@ -1,5 +1,10 @@
 from lib.rpc import AgvPosition, State
-from server.api import dispatcher
+from server.api import MAP
+from server.dispatcher import Dispatcher
+
+
+def dispatcher():
+    return Dispatcher(MAP.name, map_graph=MAP)  # the routes' singleton
 
 
 def test_index_served(client):
@@ -55,6 +60,15 @@ def test_task_submit_queue_delete(client):
 def test_task_validation(client):
     assert client.post("/api/tasks", json={"node": "nope"}).status_code == 422
     assert client.post("/api/tasks", json={"node": "n00", "action": "dance"}).status_code == 422
+    assert client.post("/api/tasks", json={"node": "n00", "ref": ["ghost"]}).status_code == 422
+
+
+def test_task_with_dependency_chain(client):
+    client.post("/api/robots")
+    t1 = client.post("/api/tasks", json={"node": "n00"}).json()
+    r = client.post("/api/tasks", json={"node": "n01", "ref": [t1["id"]]})
+    assert r.status_code == 201
+    assert r.json()["ref"][0]["id"] == t1["id"]
 
 
 def test_auto_events_toggle(client):

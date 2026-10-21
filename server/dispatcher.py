@@ -5,14 +5,16 @@ State each robot reported (the fleet itself lives on the map: map.robots).
 
 Assignment is event-driven: a new task or an incoming idle State hands
 queued work to any connected idle robot (priority desc, FIFO within a
-priority; cancelled entries are skipped lazily).
+priority; cancelled entries are skipped lazily). Tasks may depend on older
+tasks (`ref`): they route only once every dependency is done, inherit
+failed/cancelled from them, and re-enqueue (instead of failing) while
+traffic blocks their only route. Every task ever submitted lives in the
+journal; the queue only orders what is still routable.
 
 No persistent state: everything lives in RAM. Only robots registered via
 the API are tracked — State messages from unknown serials are ignored, so
 no ghosts survive a server restart.
 """
-from __future__ import annotations
-
 import itertools
 import math
 import os
@@ -20,21 +22,20 @@ import queue
 import random
 import threading
 
-from pysingleton import PyMemoized
-
 from lib.models import ACTIONS, MapGraph, PathNotFound, Task
 from lib.rpc import Part, Program, State
+from lib.singleton import PyMemoizedSafe
 from lib.world import angle_diff
 from server.robot import Robot
 from server.transport import connect_broker
 
 
-class Dispatcher(metaclass=PyMemoized):
+class Dispatcher(metaclass=PyMemoizedSafe):
     def __init__(self, name: str = "default", *, map_graph: MapGraph = None) -> None:
         self.name = name
         self.map = map_graph
         self._client = connect_broker(os.environ.get("MQTT_HOST", "mosquitto"))
-        self._tasks: dict[str, Task] = {}  # every task ever submitted (id -> Task)
+        self.journal: dict[str, Task] = {}  # every task ever submitted (id -> Task)
         self._queue: queue.PriorityQueue = queue.PriorityQueue()
         self._seq = itertools.count()  # submission order, for FIFO within a priority
         self._active_task_id: str | None = None
@@ -80,7 +81,7 @@ class Dispatcher(metaclass=PyMemoized):
             prev_program = robot.state.program_id
             robot.apply(state)
             if prev_program and not state.program_id:  # program finished or cancelled
-                task = self._tasks.get(robot.task_id or "")
+                task = self.journal.get(robot.task_id or "")
                 if task is not None and task.status == "active":
                     task.status = "done"
                 robot.task_id = None
@@ -95,11 +96,21 @@ class Dispatcher(metaclass=PyMemoized):
 
     # --- tasks ------------------------------------------------------------------
     def submit_task(self, node: str, priority: int = 0,
-                    action: str | None = None, duration: float = 2.0) -> Task:
-        task = Task(node=node, priority=priority, seq=next(self._seq),
-                    action=action, duration=duration)
+                    action: str | None = None, duration: float = 2.0,
+                    ref: list[str] | None = None) -> Task:
+        """New task -> journal + queue. `ref` are predecessor task ids; each
+        must already be in the journal (which makes dependency cycles
+        impossible: deps always point at older tasks)."""
         with self._lock:
-            self._tasks[task.id] = task
+            refs = []
+            for task_id in ref or []:
+                try:
+                    refs.append(self.journal[task_id])
+                except KeyError:
+                    raise ValueError(f"unknown dependency {task_id!r}") from None
+            task = Task(node=node, priority=priority, seq=next(self._seq),
+                        action=action, duration=duration, ref=refs)
+            self.journal[task.id] = task
             self._queue.put(task)
             self._assign()
         return task
@@ -112,25 +123,37 @@ class Dispatcher(metaclass=PyMemoized):
             duration=round(self._rng.uniform(1.0, 3.0), 1),
         )
 
-    def _next_task(self) -> Task | None:
-        """Pop the highest-priority queued task, skipping lazily-removed ones."""
+    def _next_task(self, skip: set[str] | None = None) -> Task | None:
+        """Pop the highest-priority routable task: all refs done, not in
+        `skip`. Lazily-removed entries drop; dep-pending and skipped ones
+        are re-queued (an unready high-priority task never blocks a ready
+        lower one)."""
+        skip, parked = skip or set(), []
         while True:
             try:
                 task = self._queue.get_nowait()
             except queue.Empty:
+                for t in parked:
+                    self._queue.put(t)
                 return None
-            if task.status == "queued":
+            if task.status != "queued":
+                continue  # cancelled entry: lazy delete
+            if task.id not in skip and all(t.status == "done" for t in task.ref):
+                for t in parked:
+                    self._queue.put(t)
                 return task
+            parked.append(task)
 
     def queued(self) -> list[Task]:
         with self._lock:
-            return sorted(t for t in self._tasks.values() if t.status == "queued")
+            return sorted(t for t in self.journal.values() if t.status == "queued")
 
     def remove_queued(self, task_id: str) -> bool:
         with self._lock:
-            task = self._tasks.get(task_id)
+            task = self.journal.get(task_id)
             if task is not None and task.status == "queued":
                 task.status = "cancelled"  # lazy delete from the PriorityQueue
+                self._propagate(task, "cancelled")
                 return True
             return False
 
@@ -140,7 +163,7 @@ class Dispatcher(metaclass=PyMemoized):
             if robot is None or not robot.state.program_id:
                 return False
             robot.publish_program(Program(program_id="", serial_number=serial))
-            task = self._tasks.get(robot.task_id or "")
+            task = self.journal.get(robot.task_id or "")
             robot.task_id = None
             robot.program = None
             if task is not None and self._active_task_id == task.id:
@@ -148,14 +171,26 @@ class Dispatcher(metaclass=PyMemoized):
             return True
 
     def _cancel_active_task(self) -> None:
-        task = self._tasks.get(self._active_task_id or "")
+        task = self.journal.get(self._active_task_id or "")
         if task is not None and task.status == "active":
             task.status = "cancelled"
+            self._propagate(task, "cancelled")
         self._active_task_id = None
+
+    def _propagate(self, task: Task, status: str) -> None:
+        """State inheritance: a failed/cancelled task settles its dependents
+        (transitively). Only queued tasks inherit."""
+        stack = [task]
+        while stack:
+            settled = stack.pop()
+            for other in self.journal.values():
+                if other.status == "queued" and any(d.id == settled.id for d in other.ref):
+                    other.status = status
+                    stack.append(other)
 
     def task_history(self) -> list[Task]:
         with self._lock:
-            return sorted(self._tasks.values(), key=lambda t: t.created_at)
+            return sorted(self.journal.values(), key=lambda t: t.created_at)
 
     # --- compilation ---------------------------------------------------------------
     def _compile(self, task: Task, serial: str, start_node: str, heading: float) -> Program:
@@ -182,8 +217,9 @@ class Dispatcher(metaclass=PyMemoized):
     def _assign(self) -> None:
         """Hand queued tasks to idle robots; caller must hold the lock."""
         assigned: set[str] = set()
+        parked: set[str] = set()  # unroutable this round (traffic): re-queued, skipped
         while True:
-            task = self._next_task()
+            task = self._next_task(skip=parked)
             if task is None:
                 return
             robot = next((r for r in sorted(self.map.robots.values(),
@@ -197,7 +233,8 @@ class Dispatcher(metaclass=PyMemoized):
             try:
                 program = self._compile(task, robot.serial, start, heading)
             except PathNotFound:
-                task.status = "failed"
+                self._queue.put(task)  # busy traffic: retry on a later trigger
+                parked.add(task.id)
                 continue
             task.status = "active"
             task.assigned_to = robot.serial

@@ -1,6 +1,4 @@
 """Pydantic domain models: warehouse map (graph + Dijkstra) and dispatcher tasks."""
-from __future__ import annotations
-
 import heapq
 import math
 import uuid
@@ -9,14 +7,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal
 
-from pydantic import (BaseModel, ConfigDict, Field, PrivateAttr, computed_field,
+from pydantic import (BaseModel, ConfigDict, Field, computed_field,
                       model_validator)
 
 from lib.protos import RoboProto
 
 
 class PathNotFound(Exception):
-    """No route between two nodes (unknown node or obstacles cut the graph)."""
+    """No route between two nodes (unknown node or busy traffic cut the graph)."""
 
 
 class Bounds(BaseModel):
@@ -47,10 +45,12 @@ class Edge(BaseModel):
 
 class MapGraph(BaseModel):
     """Warehouse map as one structure: edges own their endpoint Nodes (the
-    nodes list is derived from them), adjacency and search live here too.
+    nodes list is derived from them), adjacency, fleet and search live here
+    too.
 
-    Obstacles are blocked node ids: shortest_path treats every edge through
-    a blocked node as infinitely expensive (the node is never entered)."""
+    Routing is traffic-aware by default: an edge touching any node on a
+    current robot's program path costs infinity, so paths never cross a
+    busy route (an infinite total cost means no route -> PathNotFound)."""
 
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
@@ -59,7 +59,6 @@ class MapGraph(BaseModel):
     edges: list[Edge]
     # fleet registry injected by the server: serial -> Robot; kept out of dumps
     robots: dict[str, RoboProto] = Field(default_factory=dict, exclude=True)
-    _blocked: set[str] = PrivateAttr(default_factory=set)
 
     @computed_field
     @property
@@ -123,19 +122,6 @@ class MapGraph(BaseModel):
     def parking_ids(self) -> list[str]:
         return sorted(n.id for n in self.nodes if n.type == "parking")
 
-    # --- obstacles ------------------------------------------------------------
-    def block(self, node_id: str) -> None:
-        """Mark a node impassable (e.g. a stuck robot is standing on it)."""
-        self.node(node_id)  # KeyError on unknown ids
-        self._blocked.add(node_id)
-
-    def unblock(self, node_id: str) -> None:
-        self._blocked.discard(node_id)
-
-    def obstacles(self) -> set[str]:
-        """Currently blocked node ids — nodes traffic must not enter."""
-        return set(self._blocked)
-
     # --- search ---------------------------------------------------------------
     def _adjacency(self) -> dict[str, list[tuple[str, Edge]]]:
         """Neighbor -> Edge as traversed: e.end is always the node entered."""
@@ -146,15 +132,26 @@ class MapGraph(BaseModel):
         return adj
 
     def neighbors(self) -> dict[str, list[str]]:
-        """Static adjacency (ignores obstacles): node id -> neighbor ids."""
+        """Static adjacency (ignores traffic): node id -> neighbor ids."""
         return {nid: [n for n, _ in pairs] for nid, pairs in self._adjacency().items()}
 
     def shortest_path(self, start: str, goal: str,
                       edge_cost: Callable[[Edge], float] | None = None) -> list[str]:
         """Dijkstra over edges; node ids from start to goal inclusive, cost =
-        edge_cost (default: metric Edge.length). Obstacle nodes are never
-        entered. Raises PathNotFound."""
-        cost = edge_cost or (lambda e: e.length)
+        edge_cost (default: metric Edge.length, infinite on edges touching
+        any node of a current robot's program path). Raises PathNotFound —
+        including when the only route would cross busy traffic."""
+        busy = {
+            n for r in self.robots.values()
+            if r.program is not None for n in r.program.route()
+        }
+
+        def traffic_cost(e: Edge) -> float:
+            if e.start.id in busy or e.end.id in busy:
+                return math.inf
+            return e.length
+
+        cost = edge_cost or traffic_cost
         adj = self._adjacency()
         if start not in adj or goal not in adj:
             raise PathNotFound(f"{start!r} -> {goal!r}: node not in graph")
@@ -171,8 +168,6 @@ class MapGraph(BaseModel):
             if d > dist.get(cur, float("inf")):
                 continue
             for nxt, edge in adj[cur]:
-                if nxt in self._blocked:
-                    continue
                 nd = d + cost(edge)
                 if nd < dist.get(nxt, float("inf")):
                     dist[nxt] = nd
@@ -189,7 +184,9 @@ ACTIONS = (WAIT, GRAB, DROP)
 
 class Task(BaseModel):
     """One job for one robot: drive to `node`, run `action` there (a timed
-    dwell on the robot), with `priority` (higher first, FIFO within equal)."""
+    dwell on the robot), with `priority` (higher first, FIFO within equal).
+    `ref` are predecessor tasks: this one is routed only once every ref is
+    done (and inherits failed/cancelled from them)."""
 
     id: str = Field(default_factory=lambda: uuid.uuid4().hex[:8])
     seq: int = 0  # submission order; set by the dispatcher
@@ -200,6 +197,7 @@ class Task(BaseModel):
     status: Literal["queued", "active", "done", "cancelled", "failed"] = "queued"
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     assigned_to: str | None = None
+    ref: list["Task"] = Field(default_factory=list)  # predecessors (by identity)
 
     def __lt__(self, other: "Task") -> bool:
         """Dispatch order: highest priority first, then FIFO (seq)."""

@@ -2,8 +2,6 @@
 down uagv/<serial>/program, telemetry comes up uagv/<serial>/state with a
 per-subscription callback (paho message_callback_add).
 """
-from __future__ import annotations
-
 from abc import ABC, abstractmethod
 
 import paho.mqtt.client as mqtt

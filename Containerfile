@@ -2,7 +2,7 @@
 # compose.yaml builds both; robots only need the tagged `robot` image because
 # the server starts them itself through the podman socket.
 
-FROM docker.io/library/python:3.12-slim AS dispatch
+FROM docker.io/library/python:3.14-slim AS dispatch
 # uv for reproducible installs from the committed lockfile
 COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /usr/local/bin/
 # podman CLI: the server spawns robot containers through the host socket

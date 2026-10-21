@@ -1,7 +1,5 @@
 """FastAPI app factory: static UI. The dispatcher singleton (and its MQTT
 wire) realizes itself on first request — nothing lives on app.state."""
-from __future__ import annotations
-
 from pathlib import Path
 
 from fastapi import FastAPI

@@ -1,7 +1,5 @@
 """Robot: the dispatcher-side robot — its record mixin'd with its own MQTT
 wire (topic root uagv/<serial>), the fleet view of one machine."""
-from __future__ import annotations
-
 import time
 
 from lib.rpc import AgvPosition, Program, State

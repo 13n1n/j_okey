@@ -5,8 +5,6 @@ its physical Body via motion setpoints only (the world owns motion, walls
 and the 160 deg/s pivot), and emits State at 5 Hz. grab and drop are timed
 dwells. Works identically inside the local sim and the ROS2 node.
 """
-from __future__ import annotations
-
 import math
 from collections.abc import Callable
 

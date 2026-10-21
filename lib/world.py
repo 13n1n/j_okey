@@ -10,8 +10,6 @@ preserved (reprojected onto the heading) — robots slide along walls, never
 bounce, never penetrate. Fixed timestep from the caller keeps it
 deterministic.
 """
-from __future__ import annotations
-
 import math
 
 from .models import Bounds
