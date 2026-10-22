@@ -117,17 +117,46 @@ server/
 │                        label sweep, all removals in parallel with a 3 s
 │                        stop grace (containers + emptied pods, running
 │                        pods — the server's own — spared)
-└── static/index.html    one-shot UI: example.html replica, AJAX 33 ms
-                          (DOM refreshed ~4 Hz), orange route lines, orange
-                          action nodes, robots drawn at their last reported
-                          pose (no interpolation), click on a node = spawn
-                          event there (selected robot = direct order to
-                          it), inspector "Take Control" + WASD teleop
-                          (W/S drive, A/D turn 90 deg/s in 5 deg steps),
-                          map dropdown = soft reload + forced window
-                          reload, "stats" page: per-pod table (CPU/RAM free,
-                          uptime green / downtime orange) replacing the
-                          map area
+├── tapes.py             tape inventory for recorder+shelf maps (`archive`):
+│                        5 tapes per shelf node (slot 0 = the middle of the
+│                        shelf's five concentric circles), 5 files per tape,
+│                        a file = path <=128 chars + content <=16384 utf-8
+│                        chars; prefilled at startup with /docs (the repo's
+│                        *.md tree), /jokes (ithappens.ru stories) and
+│                        /discovery (universe facts); fetching a tape into
+│                        a recorder is a choreography of ordinary tasks:
+│                        swap = grab@recorder -> drop@nearest-free-shelf-
+│                        slot (chained with ref), fetch = grab@shelf ->
+│                        drop@recorder (waits on the swap grab: the moment
+│                        the old tape leaves, any idle robot may already
+│                        fetch the new one while another carries the old
+│                        tape away); recorders pick by the oldest-unused
+│                        rule and reads/writes refresh that clock
+├── console.py           the tape console: per-session shell over the tapes
+│                        (read/cat, write/tee, append/tea, list/ls/tree;
+│                        quoted args, interactive write ending on an empty
+│                        line) — line in/sync lines out over REST, fetch
+│                        progress and results drained by polling
+├── static/index.html    one-shot UI: example.html replica, AJAX 33 ms
+│                          (DOM refreshed ~4 Hz), orange route lines, orange
+│                          action nodes, robots drawn at their last reported
+│                          pose (no interpolation), click on a node = spawn
+│                          event there (selected robot = direct order to
+│                          it), inspector "Take Control" + WASD teleop
+│                          (W/S drive, A/D turn 90 deg/s in 5 deg steps),
+│                          map dropdown = soft reload + forced window
+│                          reload, "stats" page: per-pod table (CPU/RAM free,
+│                          uptime green / downtime orange) replacing the
+│                          map area; tape console (recorder+shelf maps
+│                          only): xterm.js (vendored in static/vendor)
+│                          via the console button under stats or the
+│                          backquote toggle, shelves drawn 2x with five
+│                          concentric circles (contrast ring = tape
+│                          present, dark = empty slot), the loaded tape
+│                          written on its recorder node
+└── data/                 console prefill content: jokes/ (ithappens.ru
+                           stories, fetched once at build time) and
+                           discovery/ (universe fact files)
 robot_sim/
 ├── runtime.py           ROS-free runtime: shared world+agent + embedded MQTT
 │                        (program + confirm + control subscriptions) +
@@ -151,7 +180,7 @@ without a state counts as `offline` again.
 | `GET /api/map` | warehouse graph (nodes, edges, bounds) |
 | `GET /api/maps` | available map names (map/*.json) |
 | `POST /api/map` | `{name}` soft reload: every robot pod swept, every dispatcher (journal, queue, fleet) dropped, MAP rebound; the UI force-reloads the window |
-| `GET /api/state` | fleet snapshot: robots, routes, action nodes, queue count |
+| `GET /api/state` | fleet snapshot: robots, routes, action nodes, queue count, tapes block (shelves' slot occupancy, recorders' loaded tape, tapes in transit — recorder+shelf maps only) |
 | `GET /api/stats` | per-pod statistics: cpuFreePct, ramFreePct, uptime (down when not running) |
 | `GET /api/queue` | queued tasks in dispatch order |
 | `POST /api/tasks` | submit `{node, action?, duration?, priority?, ref?}` — `ref` = predecessor task ids, all `done` before this one routes (failed/cancelled inherited from them) |
@@ -164,6 +193,8 @@ without a state counts as `offline` again.
 | `DELETE /api/robots/{serial}` | remove a robot |
 | `POST /api/robots/{serial}/orders/cancel` | cancel the robot's active order |
 | `POST /api/robots/{serial}/control` | WASD teleoperation: `{manual: true/false}` takes/releases — take is idle-robots-only (409 when busy; a controlled robot is not idle, so a second operator is refused too); while controlled the robot reports `control` status — a stuck-like obstacle traffic routes around, never assigned work or ordered aside; `{move: -1..1}` / `{turn: deg}` are motion setpoints (409 unless under control) |
+| `POST /api/console` | tape console (404 on maps without recorders+shelves): feed `{session, line}` — one input line, returns what it produced synchronously |
+| `GET /api/console/{session}` | drain the session's pending output: tape-fetch progress and command results that landed once robots finished |
 
 `wait`/`grab`/`drop` actions all dwell for `duration` seconds at the node
 (the action is simulated by a timer on the robot). A task whose goal is the
@@ -173,17 +204,24 @@ Manual control: the UI sends W/S as `{move: ±1|0}` on keydown/keyup and
 A/D as one `{turn: ±5}` every 5/90 s while held — one 90 deg/s stream of
 5 deg steps, and even a single tap turns at least 5 deg. A robot parked
 off the graph when released rejoins it on its next order (orthogonal hop
-onto the nearest free edge, then along the edge to a node).
+onto the nearest free edge, then along that edge to a node).
 
-## Intentionally out of scope (v0.1)
-
-Parallel-order arbitration beyond any-idle-robot, hard node/edge
-reservations with leases, deadlock avoidance beyond hold-and-yield,
-battery, persistence. Traffic handling: occupancy is soft
-but enforced at every node departure — a route may not cross another
-robot's current node or remaining route (an offline robot keeps its
-reservation); a blocked assignment re-enqueues, and a robot already en
-route is gated at the occupied node and either rerouted or held until
-traffic clears. The mocking seams in place: `connect_broker` (one shared
-MQTT client) and `MqttTransport.publish_program` (the wire robots answer
-on).
+Tape console (recorder+shelf maps, currently `archive`; this very README
+rides on tape as `/docs/README.md`): the console button under stats — or
+the backquote key, toggling between the console and the previous view —
+opens an xterm.js terminal with `read`/`cat`, `write`/`tee`,
+`append`/`tea` and `list`/`ls`/`tree`; quoted arguments count as one
+argument, `write <path>` without content enters interactive mode (every
+line becomes file content, an empty line finalizes, Ctrl+C cancels).
+Files live on magnetic tapes: five per shelf node (the shelf's five
+concentric circles — contrast ring = tape present), five files per tape,
+path <=128 chars, content <=16384 utf-8 chars, and a tape must sit in a
+recorder before anything is read from or written to it. The store picks
+the oldest-unused recorder, and when that one is loaded the old tape is
+swapped out first — the swap is split (grab, then a separately acked drop
+at the nearest free shelf slot) so the moment the old tape leaves the
+recorder any idle robot can already fetch the new tape while another
+carries the old one away. Reading or writing refreshes the recorder's
+last-use clock. `/docs` mirrors the repo's *.md tree at startup,
+`/jokes` holds fetched ithappens.ru stories, `/discovery` universe facts
+— spread over the tapes at random.

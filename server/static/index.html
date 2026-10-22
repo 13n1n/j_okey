@@ -4,6 +4,9 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Warehouse Robot Fleet</title>
+    <link rel="stylesheet" href="/static/vendor/xterm.min.css">
+    <script src="/static/vendor/xterm.min.js"></script>
+    <script src="/static/vendor/addon-fit.min.js"></script>
     <style>
         :root {
             --bg-main: #111;
@@ -188,6 +191,14 @@
 
         .stats-view td { padding: 10px 0; cursor: default; }
 
+        /* Tape console (recorder+shelf maps): xterm.js fills the main area */
+        .console-view {
+            position: absolute;
+            inset: 0;
+            padding: 8px;
+            background: #0c0c0c;
+        }
+
         .up   { color: #86efac; }  /* light green: uptime */
         .down { color: #fdba74; }  /* light orange: downtime */
     </style>
@@ -198,6 +209,7 @@
     <aside class="sidebar left">
         <button class="btn active" id="map-view-btn">map</button>
         <button class="btn" id="stats-view-btn">stats</button>
+        <button class="btn" id="console-view-btn" hidden>console</button>
     </aside>
 
     <!-- Main Map Area -->
@@ -216,6 +228,7 @@
                 <tbody id="stats-tbody"></tbody>
             </table>
         </div>
+        <div id="console-view" class="console-view" hidden></div>
     </main>
 
     <!-- Right Sidebar -->
@@ -269,10 +282,13 @@
             map: null,            // {bounds, nodes: [{id,x,y,type}], edges: [[a,b]]}
             nodesById: new Map(),
             robots: [],           // last /api/state robots
+            tapes: null,          // last /api/state tapes block (null: no console)
             queuedTasks: 0,
             autoEvents: false,
             selected: null,       // serial
-            view: 'map',          // 'map' | 'stats'
+            view: 'map',          // 'map' | 'stats' | 'console'
+            prevView: 'map',      // backquote toggles console <-> this
+            consoleOk: false,     // map has recorder AND shelf nodes
         };
 
         /**
@@ -388,20 +404,57 @@
                     state.robots.flatMap(r => r.actionNodes || []));
                 for (const node of state.map.nodes) {
                     const { px, py } = this.toCanvas(node.x, node.y);
-                    this.ctx.beginPath();
-                    this.ctx.arc(px, py, 16, 0, Math.PI * 2);
-                    this.ctx.fillStyle = this.nodeColor(node, actionNodes);
-                    this.ctx.fill();
-                    this.ctx.strokeStyle = '#111';
-                    this.ctx.lineWidth = 2;
-                    this.ctx.stroke();
-
+                    if (node.type === 'shelf') {
+                        this.drawShelf(node, px, py, actionNodes);
+                    } else {
+                        this.ctx.beginPath();
+                        this.ctx.arc(px, py, 16, 0, Math.PI * 2);
+                        this.ctx.fillStyle = this.nodeColor(node, actionNodes);
+                        this.ctx.fill();
+                        this.ctx.strokeStyle = '#111';
+                        this.ctx.lineWidth = 2;
+                        this.ctx.stroke();
+                    }
+                    if (node.type === 'recorder') {
+                        const tape = state.tapes && state.tapes.recorders[node.id];
+                        if (tape) {  // the loaded tape, written on the node
+                            this.ctx.fillStyle = '#fde68a';
+                            this.ctx.font = '10px Consolas, monospace';
+                            this.ctx.textAlign = 'center';
+                            this.ctx.fillText(tape, px, py + 3.5);
+                        }
+                    }
                     if (node.type !== 'path') {
                         this.ctx.fillStyle = '#888';
                         this.ctx.font = '12px Consolas, monospace';
                         this.ctx.textAlign = 'left';
                         this.ctx.fillText(node.id, px + 10, py + 24);
                     }
+                }
+            }
+
+            drawShelf(node, px, py, actionNodes) {
+                // 2x the area of a common node; five concentric circles = the
+                // five tape slots, slot 0 (the special one) in the middle.
+                // Contrast stroke = tape present, dark = empty slot.
+                const R = 16 * Math.SQRT2;
+                this.ctx.beginPath();
+                this.ctx.arc(px, py, R, 0, Math.PI * 2);
+                this.ctx.fillStyle = actionNodes.has(node.id)
+                    ? '#f59e0b' : '#1f2937';
+                this.ctx.fill();
+                this.ctx.strokeStyle = '#111';
+                this.ctx.lineWidth = 2;
+                this.ctx.stroke();
+                const slots = (state.tapes && state.tapes.shelves
+                    && state.tapes.shelves[node.id]) || [];
+                for (let slot = 0; slot < 5; slot++) {
+                    const r = 3 + (R - 6) * (slot + 1) / 5;
+                    this.ctx.beginPath();
+                    this.ctx.arc(px, py, r, 0, Math.PI * 2);
+                    this.ctx.strokeStyle = slots[slot] ? '#f59e0b' : '#262626';
+                    this.ctx.lineWidth = 2.2;
+                    this.ctx.stroke();
                 }
             }
 
@@ -451,7 +504,8 @@
             getNodeAt(mouseX, mouseY) {
                 for (const node of state.map.nodes) {
                     const { px, py } = this.toCanvas(node.x, node.y);
-                    if (Utils.dist(mouseX, mouseY, px, py) <= 16) return node;
+                    const r = node.type === 'shelf' ? 16 * Math.SQRT2 : 16;
+                    if (Utils.dist(mouseX, mouseY, px, py) <= r) return node;
                 }
                 return null;
             }
@@ -478,6 +532,121 @@
         }
 
         /**
+         * TAPE CONSOLE: xterm.js over the /api/console lines. One session per
+         * open terminal; every fed line echoes back synchronously, tape
+         * fetches finish later and are drained by the 300 ms poll.
+         */
+        class ConsoleUI {
+            constructor(app) {
+                this.app = app;
+                // randomUUID is secure-context-only (plain http on a LAN IP
+                // has no crypto.randomUUID): fall back to a plain unique id
+                this.session = (crypto.randomUUID && crypto.randomUUID())
+                    || 's-' + Date.now().toString(36) + '-'
+                       + Math.random().toString(36).slice(2, 10);
+                this.term = null;
+                this.buffer = '';    // line being typed
+                this.deferred = [];  // async output held while the user types
+                this.poller = null;
+            }
+
+            ensure() {
+                if (this.term) return;
+                const el = document.getElementById('console-view');
+                this.term = new Terminal({
+                    fontFamily: "'Consolas', 'Courier New', monospace",
+                    fontSize: 12,
+                    cursorBlink: true,
+                    theme: { background: '#0c0c0c' },
+                });
+                this.fitAddon = new FitAddon.FitAddon();
+                this.term.loadAddon(this.fitAddon);
+                this.term.open(el);
+                window.addEventListener('resize', () => this.fit());
+                this.fit();
+                this.term.onData(d => this.onData(d));
+                this.term.writeln('j-okey tape console: read, write, append, list');
+                this.prompt();
+                this.term.focus();
+            }
+
+            fit() { try { this.fitAddon.fit(); } catch (e) { /* too small */ } }
+            prompt() { this.term.write('> '); }
+
+            onData(d) {
+                if (d === '\r') {
+                    const line = this.buffer;
+                    this.buffer = '';
+                    this.term.write('\r\n');
+                    if (this.deferred.length) {
+                        this.print(this.deferred);
+                        this.deferred = [];
+                    }
+                    this.send(line);
+                } else if (d === '`') {  // backquote toggles even inside the terminal
+                    this.app.toggleConsole();
+                } else if (d === '\x7f') {
+                    if (this.buffer.length) {
+                        this.buffer = this.buffer.slice(0, -1);
+                        this.term.write('\b \b');
+                    }
+                } else if (d === '\x03') {
+                    this.buffer = '';
+                    this.term.write('^C\r\n');
+                    this.send('\x03');
+                } else if (d >= ' ') {
+                    this.buffer += d;
+                    this.term.write(d);
+                }
+            }
+
+            async send(line) {
+                try {
+                    const r = await Backend.post('/api/console',
+                        { session: this.session, line });
+                    this.print(r.output);
+                    this.prompt();
+                } catch (err) {
+                    this.term.writeln(`console error: ${err}`);
+                    this.prompt();
+                }
+            }
+
+            print(lines) { for (const l of lines || []) this.term.writeln(l); }
+
+            startPolling() {
+                if (!this.poller)
+                    this.poller = setInterval(() => this.poll(), 300);
+            }
+
+            stopPolling() {
+                clearInterval(this.poller);
+                this.poller = null;
+            }
+
+            async poll() {
+                try {
+                    const r = await Backend.get(
+                        `/api/console/${encodeURIComponent(this.session)}`);
+                    if (r.output.length) {
+                        // never garble a half-typed line: hold output until Enter
+                        if (this.buffer) this.deferred.push(...r.output);
+                        else { this.print(r.output); this.prompt(); }
+                    }
+                } catch (err) { /* transient (e.g. map switch) */ }
+            }
+
+            text() {  // full buffer as text, for e2e tests / debugging
+                if (!this.term) return '';
+                const buf = this.term.buffer.active;
+                let out = '';
+                for (let i = 0; i < buf.length; i++)
+                    out += buf.getLine(i).translateToString(true) + '\n';
+                return out;
+            }
+        }
+
+        /**
          * APP: polling + sidebar + rAF redraw
          */
         class App {
@@ -489,6 +658,9 @@
                 this.statsBusy = false;
                 this.pollCount = 0;
                 this.setupEvents();
+                // after setupEvents: even a console failure must not kill
+                // the map/fleet UI
+                this.consoleUI = new ConsoleUI(this);
                 this.loop = this.loop.bind(this);
                 requestAnimationFrame(this.loop);
             }
@@ -497,6 +669,9 @@
                 state.map = await Backend.get('/api/map');
                 state.map.edges = state.map.edges.map(e => [e.start.id, e.end.id]);
                 state.nodesById = new Map(state.map.nodes.map(n => [n.id, n]));
+                state.consoleOk = state.map.nodes.some(n => n.type === 'recorder')
+                    && state.map.nodes.some(n => n.type === 'shelf');
+                document.getElementById('console-view-btn').hidden = !state.consoleOk;
                 this.renderer.calculateLayout();
                 await this.setupMapSelect();
                 await this.poll();
@@ -529,6 +704,7 @@
             async poll() {
                 const snap = await Backend.get('/api/state');
                 state.robots = snap.robots;
+                state.tapes = snap.tapes || null;
                 if (this.pollCount++ % 8 !== 0) return;  // DOM stays ~4 Hz: cheap, clickable
                 state.queuedTasks = snap.queuedTasks;
                 state.autoEvents = snap.autoEvents;
@@ -561,13 +737,29 @@
                 }
             }
 
-            setView(view) {  // 'map' | 'stats': switch the main area entirely
+            setView(view) {  // 'map' | 'stats' | 'console': switch the main area entirely
+                if (view !== 'console') state.prevView = view;
                 state.view = view;
                 document.getElementById('map-view-btn').classList.toggle('active', view === 'map');
                 document.getElementById('stats-view-btn').classList.toggle('active', view === 'stats');
+                document.getElementById('console-view-btn').classList.toggle('active', view === 'console');
                 document.getElementById('stats-view').hidden = view !== 'stats';
-                this.renderer.canvas.style.display = view === 'stats' ? 'none' : 'block';
+                document.getElementById('console-view').hidden = view !== 'console';
+                this.renderer.canvas.style.display = view === 'map' ? 'block' : 'none';
                 if (view === 'stats') this.pollStats().catch(() => {});
+                if (view === 'console') {
+                    this.consoleUI.ensure();
+                    this.consoleUI.startPolling();
+                    this.consoleUI.term.focus();
+                } else {
+                    this.consoleUI.stopPolling();
+                    if (this.consoleUI.term) this.consoleUI.term.blur();
+                }
+            }
+
+            toggleConsole() {  // the backquote: console <-> wherever we were
+                this.setView(state.view === 'console'
+                    ? state.prevView || 'map' : 'console');
             }
 
             setupEvents() {
@@ -582,6 +774,7 @@
                     Backend.post('/api/robots').catch(console.error));
                 document.getElementById('map-view-btn').addEventListener('click', () => this.setView('map'));
                 document.getElementById('stats-view-btn').addEventListener('click', () => this.setView('stats'));
+                document.getElementById('console-view-btn').addEventListener('click', () => this.toggleConsole());
                 this.keys = new Set();  // linear keys held (KeyW / KeyS)
                 this.turnKey = null;    // turning key held (KeyA / KeyD), if any
                 this.turnTimer = null;  // its 90 deg/s stepping interval
@@ -629,6 +822,13 @@
 
             onKey(e, down) {
                 if (/^(SELECT|INPUT|TEXTAREA)$/.test(e.target.tagName)) return;
+                if (e.code === 'Backquote' && down && state.consoleOk) {
+                    // preventDefault: without it the same keypress's ` char
+                    // lands in the just-focused terminal and toggles it back
+                    e.preventDefault();
+                    this.toggleConsole();
+                    return;
+                }
                 if (!this.controlling()) { this.clearKeys(); return; }
                 const step = 5, period = 1000 * step / 90;  // 90 deg/s in 5 deg steps
                 switch (e.code) {
@@ -761,6 +961,7 @@
             const renderer = new CanvasRenderer('map-canvas');
             window.renderer = renderer;  // exposed for e2e tests / debugging
             const app = new App(renderer);
+            window.app = app;  // ditto (console text, view switching)
             await app.init().catch(err => console.error('init failed', err));
         });
     </script>

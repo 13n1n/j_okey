@@ -30,7 +30,9 @@ from lib.models import ACTIONS, Edge, MapGraph, PathNotFound, Task
 from lib.rpc import Control, Part, Program, State
 from lib.singleton import PyMemoizedSafe
 from lib.world import angle_diff
+from server.console import ConsoleService
 from server.robot import Robot
+from server.tapes import TapeStore
 from server.transport import connect_broker
 
 AT_NODE = 0.35  # m: farther from the last node = offroad (rejoin via nearest edge)
@@ -49,6 +51,15 @@ class Dispatcher(metaclass=PyMemoizedSafe):
         self.auto_events = False
         self._rng = random.Random()
         self._lock = threading.RLock()
+        # tape console (only recorder+shelf maps, e.g. `archive`): the store
+        # reacts to task completions through on_task_done callbacks
+        self.on_task_done: list = []
+        types = {n.type for n in self.map.nodes}
+        self.tapes: TapeStore | None = None
+        self.console: ConsoleService | None = None
+        if "recorder" in types and "shelf" in types:
+            self.tapes = TapeStore(self)
+            self.console = ConsoleService(self)
 
     # --- robots ---------------------------------------------------------------
     def register(self, serial: str, node_id: str) -> Robot:
@@ -95,6 +106,7 @@ class Dispatcher(metaclass=PyMemoizedSafe):
                 task = self.journal.get(robot.task_id or "")
                 if task is not None and task.status == "active":
                     task.status = "done"
+                    self._notify(task)
                 robot.task_id = None
                 robot.program = None
                 if task is not None and self._active_task_id == task.id:
@@ -172,6 +184,7 @@ class Dispatcher(metaclass=PyMemoizedSafe):
             if task is not None and task.status == "queued":
                 task.status = "cancelled"  # lazy delete from the PriorityQueue
                 self._propagate(task, "cancelled")
+                self._notify(task)
                 return True
             return False
 
@@ -226,7 +239,18 @@ class Dispatcher(metaclass=PyMemoizedSafe):
         if task is not None and task.status == "active":
             task.status = "cancelled"
             self._propagate(task, "cancelled")
+            self._notify(task)
         self._active_task_id = None
+
+    def _notify(self, task: Task) -> None:
+        """Task settled (done/cancelled/failed): wake the listeners (the
+        tape console advances its fetch missions). A broken listener must
+        not kill the wire loop."""
+        for callback in self.on_task_done:
+            try:
+                callback(task)
+            except Exception:  # noqa: BLE001
+                pass
 
     def _propagate(self, task: Task, status: str) -> None:
         """State inheritance: a failed/cancelled task settles its dependents
@@ -237,6 +261,7 @@ class Dispatcher(metaclass=PyMemoizedSafe):
             for other in self.journal.values():
                 if other.status == "queued" and any(d.id == settled.id for d in other.ref):
                     other.status = status
+                    self._notify(other)
                     stack.append(other)
 
     def task_history(self) -> list[Task]:
@@ -477,4 +502,5 @@ class Dispatcher(metaclass=PyMemoizedSafe):
                 "queuedTasks": len(self.queued()),
                 "activeTask": self._active_task_id,
                 "robots": robots,
+                "tapes": self.tapes.snapshot() if self.tapes else None,
             }

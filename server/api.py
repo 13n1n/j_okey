@@ -64,6 +64,11 @@ class MapIn(BaseModel):
     name: str
 
 
+class ConsoleIn(BaseModel):
+    session: str
+    line: str
+
+
 def _generate_name(d: Dispatcher) -> str:
     taken = set(d.serials())
     while True:
@@ -145,6 +150,24 @@ def post_task(body: TaskIn):
 def delete_queue(task_id: str):
     if not Dispatcher(MAP.name, map_graph=MAP).remove_queued(task_id):
         raise HTTPException(404, "no such queued task")
+
+
+@router.post("/console")
+def post_console(body: ConsoleIn):
+    """One console input line -> {mode, output}; tape fetches finish
+    asynchronously through GET /api/console/{session}."""
+    d = Dispatcher(MAP.name, map_graph=MAP)
+    if d.console is None:
+        raise HTTPException(404, "no tape console on this map")
+    return d.console.feed(body.session, body.line)
+
+
+@router.get("/console/{session}")
+def get_console(session: str):
+    d = Dispatcher(MAP.name, map_graph=MAP)
+    if d.console is None:
+        raise HTTPException(404, "no tape console on this map")
+    return d.console.poll(session)
 
 
 @router.post("/events/spawn", status_code=201)

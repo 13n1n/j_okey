@@ -6,6 +6,7 @@ import time
 
 import pytest
 
+from lib.models import MapGraph
 from lib.rpc import AgvPosition, State
 from server.api import MAP
 from server.dispatcher import Dispatcher
@@ -23,6 +24,25 @@ def base_url():
 
     with MonkeyPatch.context() as mp:
         app = install_fake_robots(mp)
+        config = uvicorn.Config(app, host="127.0.0.1", port=0, log_level="warning")
+        server = uvicorn.Server(config)
+        thread = threading.Thread(target=server.run, daemon=True)
+        thread.start()
+        while not server.started:
+            thread.join(0.05)
+        yield f"http://127.0.0.1:{server.servers[0].sockets[0].getsockname()[1]}"
+        server.should_exit = True
+
+
+@pytest.fixture(scope="module")
+def archive_url(base_url):  # after the normal-map tests: swap the world
+    import uvicorn
+    from _pytest.monkeypatch import MonkeyPatch
+
+    with MonkeyPatch.context() as mp:
+        app = install_fake_robots(mp)
+        import server.api as api_mod
+        mp.setattr(api_mod, "MAP", MapGraph.load("map/archive.json"))
         config = uvicorn.Config(app, host="127.0.0.1", port=0, log_level="warning")
         server = uvicorn.Server(config)
         thread = threading.Thread(target=server.run, daemon=True)
@@ -194,6 +214,96 @@ def test_ui_manual_control_and_map_switch(base_url):
         page.wait_for_function(
             "() => fetch('/api/map').then(r => r.json()).then(m => m.name === 'normal')",
             timeout=10000)
+
+        browser.close()
+    assert not errors, f"browser errors: {errors[:5]}"
+
+
+def test_ui_boots_without_secure_context(archive_url):
+    """Plain http on a LAN IP is not a secure context: crypto.randomUUID
+    is undefined there. The UI must still boot and the tape console must
+    work with the fallback session id."""
+    errors = []
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        page = browser.new_page()
+        page.on("console", lambda m: errors.append(m.text) if m.type == "error" else None)
+        page.on("pageerror", lambda e: errors.append(str(e)))
+        page.add_init_script("delete Crypto.prototype.randomUUID;")
+        page.goto(archive_url, wait_until="domcontentloaded")
+
+        assert page.evaluate("() => typeof crypto.randomUUID") == "undefined"
+        page.wait_for_function(
+            "() => document.getElementById('map-select').options.length >= 3",
+            timeout=10000)  # init ran: the dropdown is populated
+        page.wait_for_function(
+            "() => !document.getElementById('console-view-btn').hidden",
+            timeout=10000)
+
+        # the console works with the fallback session id
+        page.keyboard.press("Backquote")
+        page.wait_for_function(
+            "() => !document.getElementById('console-view').hidden", timeout=5000)
+        page.keyboard.type("list")
+        page.keyboard.press("Enter")
+        page.wait_for_function(
+            "() => window.app.consoleUI.text().includes('/jokes/')",
+            timeout=10000)
+
+        browser.close()
+    assert not errors, f"browser errors: {errors[:5]}"
+
+
+def test_ui_tape_console(archive_url):
+    errors = []
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        page = browser.new_page()
+        page.on("console", lambda m: errors.append(m.text) if m.type == "error" else None)
+        page.on("pageerror", lambda e: errors.append(str(e)))
+        page.goto(archive_url, wait_until="domcontentloaded")
+
+        # recorder+shelf map: the console button appears under stats
+        page.wait_for_function(
+            "() => !document.getElementById('console-view-btn').hidden",
+            timeout=10000)
+
+        # backquote opens the console; xterm is wired to the API session
+        page.keyboard.press("Backquote")
+        page.wait_for_function(
+            "() => !document.getElementById('console-view').hidden", timeout=5000)
+        page.keyboard.type("list")
+        page.keyboard.press("Enter")
+        page.wait_for_function(
+            "() => window.app.consoleUI.text().includes('/discovery/')",
+            timeout=10000)
+
+        # an interactive write queues a tape fetch (no robots: it stays
+        # pending) — the progress line still lands in the terminal
+        page.keyboard.type("write /e2e.txt")
+        page.keyboard.press("Enter")
+        page.keyboard.type("hello console")
+        page.keyboard.press("Enter")
+        page.keyboard.press("Enter")  # empty line finalizes
+        page.wait_for_function(
+            "() => window.app.consoleUI.text().includes('fetching T')",
+            timeout=10000)
+
+        # backquote toggles back to the previous view (the map), and in again
+        page.keyboard.press("Backquote")
+        page.wait_for_function(
+            "() => document.getElementById('console-view').hidden", timeout=5000)
+        assert page.evaluate(
+            "() => document.getElementById('map-canvas').style.display === 'block'")
+        page.keyboard.press("Backquote")
+        page.wait_for_function(
+            "() => !document.getElementById('console-view').hidden", timeout=5000)
+
+        # tapes ride the state snapshot: 10 shelves, 5 slots, all occupied
+        assert page.evaluate(
+            "() => fetch('/api/state').then(r => r.json()).then(d => "
+            "Object.keys(d.tapes.shelves).length === 10 && "
+            "Object.values(d.tapes.shelves).every(s => s.length === 5))")
 
         browser.close()
     assert not errors, f"browser errors: {errors[:5]}"

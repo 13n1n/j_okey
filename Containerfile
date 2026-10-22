@@ -15,6 +15,8 @@ RUN uv sync --frozen --no-dev
 COPY lib/ /app/lib/
 COPY server/ /app/server/
 COPY map/ /app/map/
+# the tape console prefills its /docs directory from the repo's md tree
+COPY *.md /app/
 ENV PYTHONUNBUFFERED=1 MQTT_HOST=mosquitto PATH=/app/.venv/bin:$PATH
 EXPOSE 8501
 CMD ["uvicorn", "server.main:app", "--host", "0.0.0.0", "--port", "8501"]
