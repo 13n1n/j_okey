@@ -37,10 +37,6 @@ class TaskIn(BaseModel):
         return v
 
 
-class AutoIn(BaseModel):
-    enabled: bool
-
-
 class SpawnIn(BaseModel):
     node: str | None = None  # click-to-spawn: None = any free node
 
@@ -180,13 +176,6 @@ def post_spawn_event(body: SpawnIn | None = None):
         except KeyError:
             raise HTTPException(422, f"unknown node {node!r}") from None
     return d.spawn_random_event(node).model_dump(mode="json")
-
-
-@router.post("/events/auto")
-def post_auto(body: AutoIn):
-    d = Dispatcher(MAP.name, map_graph=MAP)
-    d.auto_events = body.enabled
-    return {"autoEvents": d.auto_events}
 
 
 @router.post("/robots", status_code=201)

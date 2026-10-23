@@ -125,13 +125,6 @@ def test_task_with_dependency_chain(client):
     assert r.json()["ref"][0]["id"] == t1["id"]
 
 
-def test_auto_events_toggle(client):
-    r = client.post("/api/events/auto", json={"enabled": True})
-    assert r.json() == {"autoEvents": True}
-    assert client.get("/api/state").json()["autoEvents"] is True
-    client.post("/api/events/auto", json={"enabled": False})
-
-
 def test_cancel_program(client):
     client.post("/api/robots")
     client.post("/api/tasks", json={"node": "n00"})

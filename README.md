@@ -4,8 +4,10 @@ Web application to control a fleet of warehouse robots over VDA5050-style
 JSON. Robots are simulated only in their own containers (ROS 2 Jazzy nodes);
 the server never simulates anything — it sends programs over MQTT, gathers
 telemetry and renders each robot's last reported position on the map.
-Prioritized task queue; tasks are handed to any connected idle robot as
-soon as work arrives or a robot reports idle.
+Prioritized task list; on every incoming robot State (the dispatch tick)
+each idle robot takes the first task it can route, so a blocked robot
+never starves the queue. Watchdogs requeue tasks whose program was never
+echoed and gated robots stuck on the same blocked hop.
 
 ## Quickstart (deployed: podman compose, one container per robot)
 
@@ -74,19 +76,23 @@ server/
 ├── dispatcher.py        the dispatcher, part of the web server:
 │                        metaclass=PyMemoizedSafe singleton (lib/singleton.py,
 │                        thread-safe memoization keyed on name),
-│                        journal of every task + queue.PriorityQueue of
-│                        comparable Tasks with lazy deletion, event-driven
-│                        assignment (on task submit or incoming idle State),
+│                        journal of every task (the ready list is derived
+│                        from it: priority desc, FIFO within, deps done),
+│                        tick = every incoming State: each idle robot takes
+│                        the first task it can route (blocked work never
+│                        starves the queue),
 │                        task dependencies (ref) with state inheritance,
-│                        traffic-blocked tasks re-enqueued, give-way (the
-│                        nearest idle blocker on a blocked path gets a
-│                        direct order to a free adjacent node away from
-│                        the requester), fleet view built
+│                        give-way (the nearest idle blocker on a blocked
+│                        path gets a direct order to a free adjacent node
+│                        away from the requester), fleet view built
 │                        only from incoming States (the fleet itself is the
 │                        robots dict on the MapGraph). Confirm handshake:
 │                        free next hop -> Confirm; blocked -> flash a
 │                        recompiled route (emergency reroute); no
-│                        alternative -> the robot holds until traffic clears.
+│                        alternative -> the robot holds until traffic clears
+│                        (requeued by the stuck watchdog past HOLD_GRACE;
+│                        a program never echoed is requeued past
+│                        ACCEPT_GRACE).
 │                        Offroad robots (> 0.35 m from their node, e.g.
 │                        parked somewhere by manual control) rejoin the
 │                        graph on their next order: orthogonal blind hop
@@ -186,8 +192,7 @@ without a state counts as `offline` again.
 | `POST /api/tasks` | submit `{node, action?, duration?, priority?, ref?}` — `ref` = predecessor task ids, all `done` before this one routes (failed/cancelled inherited from them) |
 | `DELETE /api/queue/{id}` | drop a queued task |
 | `GET /api/tasks` | task history |
-| `POST /api/events/spawn` | queue a random task (random priority 0–3, ~25% with a dwell action); body `{node?}` targets a specific node (click-to-spawn) |
-| `POST /api/events/auto` | `{enabled}` — auto-queue random tasks (dark-factory seed) |
+| `POST /api/events/spawn` | queue a random task (random priority 0–3, ~25% with a dwell action); body `{node?}` targets a specific node (click-to-spawn). The UI `auto` button is pure JS: while on, it refills the queue with spawns whenever queued tasks drop below the robot count (up to `robots ± 1`, randomized) |
 | `POST /api/robots` | add robot (spawns a labelled container on a free parking node) |
 | `POST /api/robots/{serial}/goto` | direct order `{node}` for that robot — 409 when busy, or blocked with no idle blocker; idle blockers give way (ordered aside) and the order queues until the path frees, waiting for its own robot (never reassigned) |
 | `DELETE /api/robots/{serial}` | remove a robot |

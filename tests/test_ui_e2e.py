@@ -130,12 +130,23 @@ def test_ui_full_pipeline(base_url):
             "() => document.getElementById('inspector-content').textContent"
             ".includes('No robot selected')", timeout=5000)
 
-        # pause events toggles active class via real API roundtrip
-        page.click("#pause-events-btn")
+        # the auto button: toggles locally (highlight + label) and the JS
+        # refill posts spawns until roughly one task per robot is queued
+        before = page.evaluate(
+            "() => fetch('/api/tasks').then(r => r.json()).length")
+        page.click("#auto-events-btn")
         page.wait_for_function(
-            "() => document.getElementById('pause-events-btn').classList.contains('active')",
+            "() => document.getElementById('auto-events-btn').textContent === 'pause'"
+            " && document.getElementById('auto-events-btn').classList.contains('active')",
             timeout=10000)
-        page.click("#pause-events-btn")
+        page.wait_for_function(
+            "(n) => fetch('/api/tasks').then(r => r.json()).then(t => t.length > n)",
+            arg=before, timeout=10000)
+        page.click("#auto-events-btn")
+        page.wait_for_function(
+            "() => document.getElementById('auto-events-btn').textContent === 'auto'"
+            " && !document.getElementById('auto-events-btn').classList.contains('active')",
+            timeout=10000)
 
         browser.close()
     assert not errors, f"browser errors: {errors[:5]}"

@@ -1,19 +1,25 @@
 """Dispatcher: part of the web server, a memoized singleton managing all
-robots and the prioritized task queue. Robots live elsewhere (ROS2 pods)
+robots and the prioritized task list. Robots live elsewhere (ROS2 pods)
 and report over MQTT; this class only sends programs and tracks the last
 State each robot reported (the fleet itself lives on the map: map.robots).
 
-Assignment is event-driven: a new task or an incoming idle State hands
-queued work to any connected idle robot (priority desc, FIFO within a
-priority; cancelled entries are skipped lazily). Tasks may depend on older
-tasks (`ref`): they route only once every dependency is done, inherit
-failed/cancelled from them, and re-enqueue (instead of failing) while
-traffic blocks their only route. Every task ever submitted lives in the
-journal; the queue only orders what is still routable.
+Assignment is event-driven and runs on every incoming State (the tick):
+each idle robot scans the ready tasks in dispatch order (priority desc,
+FIFO within a priority) and takes the first one it can route, so as many
+tasks activate per tick as there are idle robots — a task one robot
+cannot route simply waits for the next robot's scan instead of blocking
+the rest. Tasks may depend on older tasks (`ref`): they route only once
+every dependency is done and inherit failed/cancelled from them. Every
+task ever submitted lives in the journal; the ready list is derived from
+it, there is no separate queue structure.
 
 Node departures are a confirm handshake: robots hold each node they occupy
 until released; the dispatcher confirms free hops, flashes a recompiled
 route around new blockages, or lets the robot hold until traffic clears.
+Two watchdogs keep the fleet live: a task the robot never echoed is
+requeued after ACCEPT_GRACE (lost program publish), and a gated robot
+stuck HOLD_GRACE on the same blocked hop requeues its task (deadlock
+escape, e.g. a head-on pair on a tree-shaped map).
 
 No persistent state: everything lives in RAM. Only robots registered via
 the API are tracked — State messages from unknown serials are ignored, so
@@ -22,9 +28,9 @@ no ghosts survive a server restart.
 import itertools
 import math
 import os
-import queue
 import random
 import threading
+import time
 
 from lib.models import ACTIONS, Edge, MapGraph, PathNotFound, Task
 from lib.rpc import Control, Part, Program, State
@@ -37,6 +43,8 @@ from server.transport import connect_broker
 
 AT_NODE = 0.35  # m: farther from the last node = offroad (rejoin via nearest edge)
 MIN_HOP = 0.05  # m: blind moves shorter than this are not worth a part
+ACCEPT_GRACE = 1.0  # s active without a program echo -> requeue (lost program)
+HOLD_GRACE = 20.0  # s gated on the same blocked hop -> requeue (deadlock escape)
 
 
 class Dispatcher(metaclass=PyMemoizedSafe):
@@ -45,10 +53,8 @@ class Dispatcher(metaclass=PyMemoizedSafe):
         self.map = map_graph
         self._client = connect_broker(os.environ.get("MQTT_HOST", "mosquitto"))
         self.journal: dict[str, Task] = {}  # every task ever submitted (id -> Task)
-        self._queue: queue.PriorityQueue = queue.PriorityQueue()
         self._seq = itertools.count()  # submission order, for FIFO within a priority
-        self._active_task_id: str | None = None
-        self.auto_events = False
+        self._active_task_id: str | None = None  # latest activated: display only
         self._rng = random.Random()
         self._lock = threading.RLock()
         # tape console (only recorder+shelf maps, e.g. `archive`): the store
@@ -81,15 +87,15 @@ class Dispatcher(metaclass=PyMemoizedSafe):
             robot = self.map.robots.get(serial)
             if robot is None:
                 return False
-            if robot.task_id == self._active_task_id:
-                self._cancel_active_task()
+            self._drop_robot_task(robot)  # its in-flight task dies with it
             for task in self.journal.values():
                 if task.preferred == serial and task.status == "queued":
-                    task.status = "cancelled"  # orphaned directed order
-                    self._propagate(task, "cancelled")
+                    self._settle(task, "cancelled")  # orphaned directed order
+            del self.map.robots[serial]  # before the publish below: its cancel
+            # echo reenters _on_state, and a robot still in the fleet would
+            # leave with a freshly assigned ghost task
             robot.publish_program(Program(program_id="", serial_number=serial))
             robot.close()
-            del self.map.robots[serial]
             return True
 
     def serials(self) -> list[str]:
@@ -109,23 +115,23 @@ class Dispatcher(metaclass=PyMemoizedSafe):
                     self._notify(task)
                 robot.task_id = None
                 robot.program = None
+                robot.hold_since, robot.hold_next = 0.0, None
                 if task is not None and self._active_task_id == task.id:
                     self._active_task_id = None
             if state.gated and state.program_id and robot.program is not None:
                 self._resolve_gate(robot)  # confirm-or-reroute the held node
             if not state.program_id:  # robot is idle: maybe hand it work
-                if (self.auto_events and not self.queued()
-                        and self._active_task_id is None):
-                    self.spawn_random_event()  # -> submit_task -> _assign
+                self._recover_unaccepted(robot)
                 self._assign()
 
     # --- tasks ------------------------------------------------------------------
     def submit_task(self, node: str, priority: int = 0,
                     action: str | None = None, duration: float = 2.0,
                     ref: list[str] | None = None) -> Task:
-        """New task -> journal + queue. `ref` are predecessor task ids; each
-        must already be in the journal (which makes dependency cycles
-        impossible: deps always point at older tasks)."""
+        """New task -> journal (the ready list is derived). `ref` are
+        predecessor task ids; each must already be in the journal (which
+        makes dependency cycles impossible: deps always point at older
+        tasks)."""
         with self._lock:
             refs = []
             for task_id in ref or []:
@@ -136,7 +142,6 @@ class Dispatcher(metaclass=PyMemoizedSafe):
             task = Task(node=node, priority=priority, seq=next(self._seq),
                         action=action, duration=duration, ref=refs)
             self.journal[task.id] = task
-            self._queue.put(task)
             self._assign()
         return task
 
@@ -153,28 +158,8 @@ class Dispatcher(metaclass=PyMemoizedSafe):
             duration=round(self._rng.uniform(1.0, 3.0), 1),
         )
 
-    def _next_task(self, skip: set[str] | None = None) -> Task | None:
-        """Pop the highest-priority routable task: all refs done, not in
-        `skip`. Lazily-removed entries drop; dep-pending and skipped ones
-        are re-queued (an unready high-priority task never blocks a ready
-        lower one)."""
-        skip, parked = skip or set(), []
-        while True:
-            try:
-                task = self._queue.get_nowait()
-            except queue.Empty:
-                for t in parked:
-                    self._queue.put(t)
-                return None
-            if task.status != "queued":
-                continue  # cancelled entry: lazy delete
-            if task.id not in skip and all(t.status == "done" for t in task.ref):
-                for t in parked:
-                    self._queue.put(t)
-                return task
-            parked.append(task)
-
     def queued(self) -> list[Task]:
+        """Dispatch order: priority desc, FIFO within a priority."""
         with self._lock:
             return sorted(t for t in self.journal.values() if t.status == "queued")
 
@@ -182,9 +167,7 @@ class Dispatcher(metaclass=PyMemoizedSafe):
         with self._lock:
             task = self.journal.get(task_id)
             if task is not None and task.status == "queued":
-                task.status = "cancelled"  # lazy delete from the PriorityQueue
-                self._propagate(task, "cancelled")
-                self._notify(task)
+                self._settle(task, "cancelled")
                 return True
             return False
 
@@ -193,19 +176,29 @@ class Dispatcher(metaclass=PyMemoizedSafe):
             robot = self.map.robots.get(serial)
             if robot is None or not robot.state.program_id:
                 return False
+            self._drop_robot_task(robot)  # first: the cancel echo below must
+            # not mark the task done nor reassign anything mid-cancel
             robot.publish_program(Program(program_id="", serial_number=serial))
-            self._drop_robot_task(robot)
             return True
 
     def _drop_robot_task(self, robot: Robot) -> None:
-        """Forget the robot's in-flight order and settle its bookkeeping
-        (cancelled only when it was THE active task; give-way orders keep
-        their own lifecycle, as in cancel_robot)."""
+        """Forget the robot's in-flight order and cancel it — whatever slot
+        it is in (give-way orders and every concurrent active alike)."""
         task = self.journal.get(robot.task_id or "")
         robot.task_id = None
         robot.program = None
-        if task is not None and self._active_task_id == task.id:
-            self._cancel_active_task()
+        robot.hold_since, robot.hold_next = 0.0, None
+        if task is not None and task.status == "active":
+            self._settle(task, "cancelled")
+
+    def _settle(self, task: Task, status: str) -> None:
+        """Task settled (cancelled/failed): flip the status, clear the
+        display slot if it points here, settle dependents, wake listeners."""
+        task.status = status
+        if self._active_task_id == task.id:
+            self._active_task_id = None
+        self._propagate(task, status)
+        self._notify(task)
 
     # --- manual control ---------------------------------------------------------
     def take_control(self, serial: str) -> Robot:
@@ -234,13 +227,22 @@ class Dispatcher(metaclass=PyMemoizedSafe):
             robot.publish_control(Control(manual=False))
             return robot
 
-    def _cancel_active_task(self) -> None:
-        task = self.journal.get(self._active_task_id or "")
+    def _recover_unaccepted(self, robot: Robot) -> None:
+        """A task the robot never echoed (lost program publish, or a missed
+        completion transition) would keep it non-idle forever while the UI
+        shows 'idle': past ACCEPT_GRACE the task goes back to the queue and
+        the robot is assignable again."""
+        if (robot.task_id is None or robot.state.program_id
+                or time.monotonic() - robot.assigned_at <= ACCEPT_GRACE):
+            return
+        task = self.journal.get(robot.task_id)
+        robot.task_id = None
+        robot.program = None
         if task is not None and task.status == "active":
-            task.status = "cancelled"
-            self._propagate(task, "cancelled")
-            self._notify(task)
-        self._active_task_id = None
+            task.status = "queued"
+            task.assigned_to = None
+            if self._active_task_id == task.id:
+                self._active_task_id = None
 
     def _notify(self, task: Task) -> None:
         """Task settled (done/cancelled/failed): wake the listeners (the
@@ -306,7 +308,7 @@ class Dispatcher(metaclass=PyMemoizedSafe):
         nearest edge with a free endpoint, then rotate + move along that
         edge to the free endpoint nearest the landing point — the route
         search starts there. No free endpoint anywhere -> PathNotFound
-        (the caller re-enqueues, the usual traffic-blocked semantics)."""
+        (the task stays queued until traffic clears)."""
         busy = self.map.busy_nodes(exclude_serial=serial)
         found = self.map.nearest_edge(*position, blocked_nodes=busy)
         if found is None:
@@ -334,19 +336,35 @@ class Dispatcher(metaclass=PyMemoizedSafe):
     def _resolve_gate(self, robot: Robot) -> None:
         """A robot holding a node waits for us. Next hop free -> confirm the
         departure; blocked -> flash a recompiled route (receipt resets the
-        robot's gate); no alternative -> hold (retried on every incoming
-        state, so a freed blocker releases the robot by itself)."""
+        robot's gate); stuck HOLD_GRACE on the same blocked hop -> requeue
+        the task (deadlock escape, e.g. a head-on pair on a tree); otherwise
+        hold (retried on every incoming state, so a freed blocker releases
+        the robot by itself)."""
         node = robot.state.last_node_id
         nxt = next((p.node for p in robot.program.parts[robot.state.part_index:]
                     if p.op == "move" and p.node), None)
-        if nxt is None:
+        if nxt is None or nxt not in self.map.busy_nodes(exclude_serial=robot.serial):
+            robot.hold_since, robot.hold_next = 0.0, None
+            if nxt is not None:
+                robot.publish_confirm(node)  # next hop free: departure released
             return  # dwell / finish at the goal: nothing to gate
-        if nxt not in self.map.busy_nodes(exclude_serial=robot.serial):
-            robot.publish_confirm(node)
-            return
         task = self.journal.get(robot.task_id or "")
         if task is None:
+            robot.hold_since, robot.hold_next = 0.0, None
             robot.publish_confirm(node)  # no task bookkeeping: just let it go
+            return
+        now = time.monotonic()
+        if nxt != robot.hold_next:
+            robot.hold_next, robot.hold_since = nxt, now  # first sight of this block
+        elif (task.status == "active" and now - robot.hold_since >= HOLD_GRACE):
+            task.status, task.assigned_to = "queued", None
+            robot.task_id = None
+            robot.program = None
+            robot.hold_since, robot.hold_next = 0.0, None
+            if self._active_task_id == task.id:
+                self._active_task_id = None
+            robot.publish_program(Program(program_id="", serial_number=robot.serial))
+            self._assign()  # freed robot + requeued task: redispatch at once
             return
         heading = robot.state.agv_position.theta if robot.state.agv_position else 0.0
         try:
@@ -381,7 +399,6 @@ class Dispatcher(metaclass=PyMemoizedSafe):
                 task = Task(node=node_id, seq=next(self._seq),
                             preferred=serial)  # never stolen by another robot
                 self.journal[task.id] = task
-                self._queue.put(task)
                 return task  # queued: activates once the blocker has moved
 
     def _direct_order(self, robot: Robot, node_id: str) -> Task:
@@ -402,6 +419,8 @@ class Dispatcher(metaclass=PyMemoizedSafe):
         task.assigned_to = robot.serial
         robot.program = program
         robot.task_id = task.id
+        robot.assigned_at = time.monotonic()
+        robot.hold_since, robot.hold_next = 0.0, None
         self._active_task_id = task.id
         robot.publish_program(program)
 
@@ -440,41 +459,38 @@ class Dispatcher(metaclass=PyMemoizedSafe):
 
     # --- assignment ----------------------------------------------------------------
     def _assign(self) -> None:
-        """Hand queued tasks to idle robots; caller must hold the lock.
-        A directed order (task.preferred) waits for its own robot — it is
-        never handed to anyone else."""
-        assigned: set[str] = set()
-        parked: set[str] = set()  # unroutable this round (traffic): re-queued, skipped
-        while True:
-            task = self._next_task(skip=parked)
-            if task is None:
-                return
-            if task.preferred:
-                robot = self.map.robots.get(task.preferred)
-                if robot is None or not robot.idle() or robot.serial in assigned:
-                    self._queue.put(task)  # its robot is not free (yet): wait
-                    parked.add(task.id)
-                    continue
-            else:
-                robot = next((r for r in sorted(self.map.robots.values(),
-                                                key=lambda x: x.serial)
-                              if r.idle() and r.serial not in assigned), None)
-                if robot is None:
-                    self._queue.put(task)  # nobody idle: back in the queue
-                    return
-            start = robot.state.last_node_id or self.map.parking_ids()[0]
-            pos = robot.state.agv_position
-            heading = pos.theta if pos else 0.0
-            try:
-                program = self._compile(task, robot.serial, start, heading,
-                                        (pos.x, pos.y) if pos else None)
-            except PathNotFound as exc:
-                self._queue.put(task)  # busy traffic: retry on a later trigger
-                parked.add(task.id)
-                self._clear_nearest_idle_blocker(exc.blockers, robot, goal=task.node)
+        """One dispatch tick: every idle robot takes the first ready task it
+        can route (priority desc, FIFO within), so as many tasks activate
+        per tick as there are idle robots. A task one robot cannot route is
+        skipped for that robot only — blocked work never starves the rest.
+        A directed order (task.preferred) is only ever handed to its own
+        robot. Caller must hold the lock."""
+        ready = sorted(t for t in self.journal.values()
+                       if t.status == "queued"
+                       and all(r.status == "done" for r in t.ref))
+        for robot in sorted(self.map.robots.values(), key=lambda r: r.serial):
+            if not robot.idle():
                 continue
-            self._activate(robot, task, program)
-            assigned.add(robot.serial)
+            nudged = False
+            for task in ready:
+                if task.status != "queued":
+                    continue  # taken by an earlier robot this tick
+                if task.preferred and task.preferred != robot.serial:
+                    continue  # a directed order waits for its own robot
+                start = robot.state.last_node_id or self.map.parking_ids()[0]
+                pos = robot.state.agv_position
+                heading = pos.theta if pos else 0.0
+                try:
+                    program = self._compile(task, robot.serial, start, heading,
+                                            (pos.x, pos.y) if pos else None)
+                except PathNotFound as exc:
+                    if not nudged:  # one give-way nudge per robot per tick
+                        nudged = True
+                        self._clear_nearest_idle_blocker(exc.blockers, robot,
+                                                         goal=task.node)
+                    continue  # next task: this one waits for clearer traffic
+                self._activate(robot, task, program)
+                break  # this robot is busy now: one task per robot per tick
 
     # --- snapshots -------------------------------------------------------------------
     def snapshot(self) -> dict:
@@ -498,7 +514,6 @@ class Dispatcher(metaclass=PyMemoizedSafe):
                     "actionNodes": action_nodes,
                 })
             return {
-                "autoEvents": self.auto_events,
                 "queuedTasks": len(self.queued()),
                 "activeTask": self._active_task_id,
                 "robots": robots,

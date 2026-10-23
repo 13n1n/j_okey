@@ -240,7 +240,7 @@
 
         <div class="fleet-controls">
             <button class="btn" id="spawn-event-btn">spawn event</button>
-            <button class="btn" id="pause-events-btn">pause events</button>
+            <button class="btn" id="auto-events-btn">auto</button>
         </div>
 
         <select id="map-select" class="map-select" title="switch map (soft reload: robots swept, page reloaded)"></select>
@@ -284,7 +284,7 @@
             robots: [],           // last /api/state robots
             tapes: null,          // last /api/state tapes block (null: no console)
             queuedTasks: 0,
-            autoEvents: false,
+            autoEvents: false,   // the auto button: UI-local, JS-side refill
             selected: null,       // serial
             view: 'map',          // 'map' | 'stats' | 'console'
             prevView: 'map',      // backquote toggles console <-> this
@@ -707,12 +707,19 @@
                 state.tapes = snap.tapes || null;
                 if (this.pollCount++ % 8 !== 0) return;  // DOM stays ~4 Hz: cheap, clickable
                 state.queuedTasks = snap.queuedTasks;
-                state.autoEvents = snap.autoEvents;
                 document.getElementById('queued-count').textContent = snap.queuedTasks;
-                document.getElementById('pause-events-btn')
-                    .classList.toggle('active', snap.autoEvents);
+                this.autoRefill(snap);
                 this.updateTable();
                 this.updateInspector();
+            }
+
+            autoRefill(snap) {  // the auto button: keep roughly one task per robot queued
+                if (!state.autoEvents || !snap.robots.length) return;
+                if (snap.queuedTasks >= snap.robots.length) return;
+                const jitter = [-1, 0, 1][Math.floor(Math.random() * 3)];
+                const n = Math.max(1, snap.robots.length + jitter);
+                for (let i = 0; i < n; i++)
+                    Backend.post('/api/events/spawn').catch(console.error);
             }
 
             async pollStats() {
@@ -765,10 +772,12 @@
             setupEvents() {
                 document.getElementById('spawn-event-btn').addEventListener('click', () =>
                     Backend.post('/api/events/spawn').catch(console.error));
-                document.getElementById('pause-events-btn').addEventListener('click', async () => {
-                    await Backend.post('/api/events/auto', { enabled: !state.autoEvents })
-                        .catch(console.error);
-                    this.poll().catch(() => {});
+                document.getElementById('auto-events-btn').addEventListener('click', () => {
+                    state.autoEvents = !state.autoEvents;
+                    const btn = document.getElementById('auto-events-btn');
+                    btn.classList.toggle('active', state.autoEvents);
+                    btn.textContent = state.autoEvents ? 'pause' : 'auto';
+                    this.poll().catch(() => {});  // refill at once when the queue is low
                 });
                 document.getElementById('add-robot-btn').addEventListener('click', () =>
                     Backend.post('/api/robots').catch(console.error));

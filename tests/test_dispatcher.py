@@ -1,4 +1,5 @@
 import math
+import time
 import uuid
 
 import pytest
@@ -8,7 +9,7 @@ from lib.models import MapGraph, PathNotFound, Task
 from lib.protos import RoboProto
 from lib.rpc import AgvPosition, State
 from lib.world import TICK, Body, PhysicalWorld
-from server.dispatcher import Dispatcher
+from server.dispatcher import ACCEPT_GRACE, HOLD_GRACE, Dispatcher
 from server.transport import MqttTransport
 
 MAP = MapGraph.load("map/normal.json")  # read-only lookups (coords, nodes)
@@ -53,23 +54,22 @@ def test_task_ordering_priority_then_fifo():
     assert sorted([a, b, c, d]) == [b, d, a, c]  # FIFO within equal priority
 
 
-def test_queue_is_stdlib_priority_queue():
+def test_dispatch_order_priority_first():
     d = make_dispatcher()
     t_low = d.submit_task("n00", priority=0)
     t_high = d.submit_task("n01", priority=5)
-    assert d._queue.qsize() == 2
     assert [t.id for t in d.queued()] == [t_high.id, t_low.id]
-    assert d._next_task() is t_high
+    add_robot(d, "r1", "n22")  # one robot reports idle
+    assert t_high.status == "active" and t_low.status == "queued"
 
 
-def test_remove_queued_is_lazy():
+def test_remove_queued_cancels():
     d = make_dispatcher()
     t1 = d.submit_task("n00", priority=5)
     t2 = d.submit_task("n01", priority=0)
     assert d.remove_queued(t1.id) is True
     assert d.remove_queued(t1.id) is False  # already cancelled
     assert d.queued() == [t2]
-    assert d._next_task() is t2  # cancelled entry skipped lazily
     assert t1.status == "cancelled"
 
 
@@ -279,6 +279,29 @@ def test_no_reassignment_before_acceptance():
     assert t1.status == "done" and t2.status == "active"
 
 
+def test_unaccepted_task_requeues_after_grace(monkeypatch):
+    """A task the robot never echoed (lost program publish) used to zombie
+    the robot — 'idle' in the UI, never assignable again. Past the grace
+    it requeues and the robot is back in the fleet."""
+    d = make_dispatcher()
+    add_robot(d, "r1", "n22")
+    t = d.submit_task("n00")
+    assert t.status == "active"
+    report(d, "r1")  # idle blip inside the grace: the pending task is kept
+    assert t.status == "active" and d.map.robots["r1"].task_id == t.id
+    real_assign, now = d._assign, time.monotonic()
+    monkeypatch.setattr("server.dispatcher.time.monotonic",
+                        lambda: now + ACCEPT_GRACE + 0.5)
+    monkeypatch.setattr(d, "_assign", lambda: None)  # observe the requeue itself
+    report(d, "r1")  # still no echo: grace expired
+    assert t.status == "queued" and t.assigned_to is None
+    robot = d.map.robots["r1"]
+    assert robot.task_id is None and robot.idle()  # zombie cured
+    monkeypatch.setattr(d, "_assign", real_assign)
+    report(d, "r1")  # next tick: the freed robot re-takes the task
+    assert t.status == "active" and t.assigned_to == "r1"
+
+
 def test_blocked_task_reenqueues_until_traffic_clears():
     d = make_dispatcher()
     add_robot(d, "r1", "n24")
@@ -291,6 +314,21 @@ def test_blocked_task_reenqueues_until_traffic_clears():
     report(d, "r1", program_id=keep.id)
     report(d, "r1", program_id="", node_id="n26")  # gateway freed
     assert blocked.status == "active"  # retried on the completion trigger
+
+
+def test_blocked_first_robot_does_not_starve_queue():
+    """The live-site bug: the first-idle-by-serial robot wedged behind busy
+    traffic used to park every task for the whole round — the next robot
+    must still take the first task IT can route in the same tick."""
+    d = make_dispatcher()
+    add_robot(d, "a-trapped", "n26")   # sorts first; its only exit is n25
+    add_robot(d, "b-holder", "n25")
+    add_robot(d, "c-free", "n22")
+    keep = d.goto("b-holder", "n15")   # busy: holds the only gateway
+    t = d.submit_task("n00")           # west corner: unreachable for a-trapped
+    assert t.status == "active" and t.assigned_to == "c-free"
+    assert keep.status == "active"     # the holder kept its own order
+    assert d.map.robots["a-trapped"].task_id is None  # waits, nothing stolen
 
 
 def test_dependency_gates_routing():
@@ -390,6 +428,66 @@ def test_remove_robot_cancels_task_and_clears_fleet():
     assert t.status == "cancelled"
 
 
+def test_remove_robot_cancels_its_inflight_task_any_slot():
+    """The live-site ghost: with several concurrent tasks only the latest
+    used to be cancelled on removal — every other robot left an orphaned
+    'active' task behind."""
+    d = make_dispatcher()
+    add_robot(d, "r1", "n22")
+    add_robot(d, "r2", "n26")
+    t1 = d.submit_task("n00")
+    report(d, "r1", program_id=t1.id)
+    t2 = d.submit_task("n36")  # activated last -> holds the display slot
+    report(d, "r2", program_id=t2.id)
+    assert d._active_task_id == t2.id
+    assert d.remove_robot("r1") is True
+    assert t1.status == "cancelled"  # used to stay 'active' forever
+    assert t2.status == "active"     # the surviving robot's task untouched
+
+
+def _echo_publish(monkeypatch, d):
+    """publish_program echoes the way a real robot does — synchronously,
+    reentering _on_state before the caller finishes."""
+    def echo(self, program):
+        robot = d.map.robots.get(self.serial)
+        if robot is None:
+            return  # already removed from the fleet: dead wire
+        d._on_state(self.serial, robot.state.model_copy(
+            update={"program_id": program.program_id, "gated": False,
+                    "part_index": 0}))
+    monkeypatch.setattr(MqttTransport, "publish_program", echo)
+
+
+def test_remove_robot_reentrant_echo_assigns_no_ghost(monkeypatch):
+    """The live-site ghost task: the cancel echo published during removal
+    reenters _on_state while the robot is still in the fleet — _assign must
+    not hand the dying robot a fresh task."""
+    d = make_dispatcher()
+    add_robot(d, "r1", "n22")
+    add_robot(d, "r2", "n26")
+    t1 = d.submit_task("n00")
+    report(d, "r1", program_id=t1.id)
+    t2 = d.submit_task("n01")  # queued while r1 is removed
+    _echo_publish(monkeypatch, d)
+    assert d.remove_robot("r1") is True
+    assert d.serials() == ["r2"]
+    assert t1.status == "cancelled"
+    assert t2.status == "queued" and t2.assigned_to is None  # no ghost
+    report(d, "r2")  # the survivor takes over instead
+    assert t2.status == "active" and t2.assigned_to == "r2"
+
+
+def test_cancel_robot_settles_task_cancelled(monkeypatch):
+    d = make_dispatcher()
+    add_robot(d, "r1", "n22")
+    t = d.submit_task("n00")
+    report(d, "r1", program_id=t.id)
+    _echo_publish(monkeypatch, d)
+    assert d.cancel_robot("r1") is True
+    assert t.status == "cancelled"  # operator cancel, not a silent 'done'
+    assert d.map.robots["r1"].idle()  # back in the pool
+
+
 def test_duplicate_serial_rejected():
     d = make_dispatcher()
     d.register("r1", "n22")
@@ -465,7 +563,6 @@ def test_preferred_task_waits_for_its_busy_robot():
     assert t_busy.assigned_to == "r1"
     directed = Task(node="n01", seq=99, preferred="r1")  # r1's directed order
     d.journal[directed.id] = directed
-    d._queue.put(directed)
     report(d, "r2")  # trigger: r1 busy, r2 idle — but the order is r1's
     assert directed.status == "queued"
     assert d.map.robots["r2"].task_id is None  # nobody steals it
@@ -525,10 +622,11 @@ def test_only_nearest_idle_blocker_moves():
     add_robot(d, "r1", "n22")
     add_robot(d, "r2", "n24")  # nearer to r1
     add_robot(d, "r3", "n25")  # farther, also on the only path
-    d.submit_task("n26")
-    assert d.map.robots["r2"].task_id is not None  # nearest moved
-    assert d.map.robots["r3"].task_id is None       # the rest stay put
+    t = d.submit_task("n26")
+    assert d.map.robots["r2"].task_id is not None  # nearest blocker moved aside
     assert d.map.robots["r2"].program.route()[0] in ("n14", "n34")  # away hop
+    # the robot already standing next to the goal takes the task itself
+    assert t.status == "active" and t.assigned_to == "r3"
 
 
 def test_gated_robot_confirmed_when_next_hop_free(monkeypatch):
@@ -582,6 +680,31 @@ def test_gated_robot_holds_until_gateway_frees(monkeypatch):
     assert confirms == ["n24"] and not flashed  # original route confirmed
 
 
+def test_gated_hold_too_long_requeues_task(monkeypatch):
+    """Stuck watchdog: gated on the same blocked hop past HOLD_GRACE the
+    task requeues (deadlock escape) instead of holding forever."""
+    d = make_dispatcher()
+    add_robot(d, "r1", "n22")
+    t = d.submit_task("n26")           # n26 is reachable only through n25
+    report(d, "r1", program_id=t.id)
+    add_robot(d, "r2", "n25")
+    d.goto("r2", "n15")                # r2 is busy holding the gateway
+    report(d, "r1", program_id=t.id, node_id="n24", gated=True, part_index=2)
+    assert t.status == "active"        # holding, inside the grace
+    now = time.monotonic()
+    monkeypatch.setattr("server.dispatcher.time.monotonic",
+                        lambda: now + HOLD_GRACE + 1.0)
+    cancels = []
+    monkeypatch.setattr(MqttTransport, "publish_program",
+                        lambda self, p: cancels.append(p))
+    report(d, "r1", program_id=t.id, node_id="n24", gated=True, part_index=2)
+    assert t.status == "queued"        # escaped: the task is back in the pool
+    assert d.map.robots["r1"].task_id is None
+    assert cancels and cancels[0].program_id == ""  # robot's program cancelled
+    report(d, "r2", program_id="", node_id="n15")  # gateway freed -> redispatch
+    assert t.status == "active"
+
+
 def test_gated_hold_clears_idle_blocker(monkeypatch):
     d = make_dispatcher()
     add_robot(d, "r1", "n22")
@@ -609,16 +732,8 @@ def test_gated_robot_at_goal_dwell_ignored(monkeypatch):
     monkeypatch.setattr(MqttTransport, "publish_confirm",
                         lambda self, node: confirms.append(node))
     report(d, "r1", program_id=t.id, node_id="n23", gated=True,
-           part_index=1)  # arrived, dwelling
+            part_index=1)  # arrived, dwelling
     assert confirms == []  # no next move: nothing to gate
-
-
-def test_auto_events():
-    d = make_dispatcher()
-    add_robot(d, "r1", "n22")
-    d.auto_events = True
-    report(d, "r1")  # any idle state with an empty queue spawns an event
-    assert len(d.queued()) + (1 if d.snapshot()["activeTask"] else 0) >= 1
 
 
 # --- manual (WASD) control -------------------------------------------------

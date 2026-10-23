@@ -2,6 +2,7 @@
 swap choreography on the archive map (10 shelves x 5 tapes, 3 recorders).
 Robots are fed by hand (the conftest way): publish_program is a no-op, so
 tasks complete through explicit _on_state completion reports."""
+import time
 import uuid
 
 from lib.models import MapGraph
@@ -52,6 +53,7 @@ def drive(d: Dispatcher, serial: str = "r1") -> list:
         t.status = t.status if t.status == "active" else "active"
         t.assigned_to = serial
         robot.task_id = t.id
+        robot.assigned_at = time.monotonic()  # as _activate would stamp it
         finish(d, serial, t)
         done.append(t)
 

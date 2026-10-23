@@ -17,6 +17,9 @@ class RobotRecord:
         self.program: Program | None = None
         self.task_id: str | None = None
         self.manual = False  # WASD teleoperation: untouchable obstacle
+        self.assigned_at = 0.0  # monotonic stamp of the last activation (acceptance grace)
+        self.hold_since = 0.0  # gated-hold watchdog: waiting on hold_next since
+        self.hold_next: str | None = None
 
     def apply(self, state: State) -> None:
         self.state = state

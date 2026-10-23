@@ -2,6 +2,7 @@
 interactive write mode, and asynchronous read/write results that arrive
 once the tape-fetching robots finish (fed by hand, the conftest way)."""
 import re
+import time
 
 import pytest
 from _pytest.monkeypatch import MonkeyPatch
@@ -67,6 +68,7 @@ def drive_to_completion():
         t.status = "active"
         t.assigned_to = "r1"
         robot.task_id = t.id
+        robot.assigned_at = time.monotonic()  # as _activate would stamp it
         node = api_mod.MAP.node(t.node)
         robot.apply(State(serial_number="r1", program_id=t.id,
                           last_node_id=t.node,
