@@ -230,6 +230,76 @@ def test_ui_manual_control_and_map_switch(base_url):
     assert not errors, f"browser errors: {errors[:5]}"
 
 
+def test_ui_stuck_say_and_unstable_link(base_url):
+    """The three fleet-ops widgets: the stuck flag, the QoS 0 speech bubble
+    and the unstable-link checkbox on the stats page."""
+    errors = []
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        page = browser.new_page()
+        page.on("console", lambda m: errors.append(m.text) if m.type == "error" else None)
+        page.on("pageerror", lambda e: errors.append(str(e)))
+        page.goto(base_url, wait_until="domcontentloaded")
+
+        # fresh fleet (the map-switch test swept it): one idle robot
+        page.click("#add-robot-btn")
+        page.wait_for_function(
+            "() => document.querySelectorAll('#fleet-tbody tr').length === 1", timeout=10000)
+        serial = page.evaluate(
+            "() => fetch('/api/state').then(r => r.json()).then(d => d.robots[0].serial)")
+
+        # stuck: red button on the inspector, green 'unstuck' once flagged
+        page.locator("#fleet-tbody tr:first-child td").first.click()
+        stuck = page.get_by_role("button", name="stuck", exact=True)
+        page.wait_for_function(
+            "() => [...document.querySelectorAll('#inspector-content button')]"
+            ".some(b => b.textContent === 'stuck')", timeout=10000)
+        assert "last msg:" in page.inner_text("#inspector-content")
+        stuck.click()
+        page.wait_for_function(
+            "(s) => fetch('/api/state').then(r => r.json())"
+            ".then(d => d.robots.find(x => x.serial === s).status === 'stuck')",
+            arg=serial, timeout=10000)
+        unstuck = page.get_by_role("button", name="unstuck", exact=True)
+        assert "btn-green" in unstuck.get_attribute("class")
+        unstuck.click()
+        page.wait_for_function(
+            "(s) => fetch('/api/state').then(r => r.json())"
+            ".then(d => d.robots.find(x => x.serial === s).status === 'idle')",
+            arg=serial, timeout=10000)
+
+        # say (QoS 0): typed in the inspector; the robot echoes the bubble
+        # with its telemetry — feed that state the way a real robot would
+        page.fill("#say-input", "hi e2e")
+        page.click("#say-btn")
+        d = Dispatcher(MAP.name, map_graph=MAP)
+        n = MAP.node("n22")
+        d._on_state(serial, State(serial_number=serial, last_node_id="n22",
+                                  saying="hi e2e",
+                                  agv_position=AgvPosition(x=n.x, y=n.y, theta=0.0)))
+        page.wait_for_function(
+            "() => fetch('/api/state').then(r => r.json())"
+            ".then(d => d.robots[0].saying === 'hi e2e')", timeout=10000)
+        # the bubble renders on the map canvas (view never left the map)
+
+        # unstable link: checkbox column on the stats page
+        page.click("#stats-view-btn")
+        page.wait_for_selector("#stats-tbody input[type=checkbox]", timeout=10000)
+        page.check("#stats-tbody input[type=checkbox]")
+        page.wait_for_function(
+            "(s) => fetch('/api/state').then(r => r.json())"
+            ".then(d => d.robots.find(x => x.serial === s).unstable === true)",
+            arg=serial, timeout=10000)
+        page.uncheck("#stats-tbody input[type=checkbox]")
+        page.wait_for_function(
+            "(s) => fetch('/api/state').then(r => r.json())"
+            ".then(d => d.robots.find(x => x.serial === s).unstable === false)",
+            arg=serial, timeout=10000)
+
+        browser.close()
+    assert not errors, f"browser errors: {errors[:5]}"
+
+
 def test_ui_boots_without_secure_context(archive_url):
     """Plain http on a LAN IP is not a secure context: crypto.randomUUID
     is undefined there. The UI must still boot and the tape console must

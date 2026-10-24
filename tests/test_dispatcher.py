@@ -796,3 +796,70 @@ def test_controlled_robot_never_ordered_aside(monkeypatch):
     with pytest.raises(PathNotFound):
         d.goto("r1", "n22")  # give-way finds no idle blocker to clear
     assert "blocker" not in orders
+
+
+# --- stuck (operator-flagged jam) ---------------------------------------------
+def test_stuck_idle_only_and_freezes_robot():
+    d = make_dispatcher()
+    add_robot(d, "r1", "n22")
+    t = d.submit_task("n00")
+    report(d, "r1", program_id=t.id)
+    with pytest.raises(ValueError, match="busy"):  # busy robot: keep the task
+        d.set_stuck("r1", True)
+    assert not d.map.robots["r1"].stuck and t.status == "active"
+    report(d, "r1", program_id="", node_id="n00")  # finished -> idle
+    d.set_stuck("r1", True)
+    robot = d.map.robots["r1"]
+    assert robot.stuck and not robot.idle() and robot.status == "stuck"
+    t2 = d.submit_task("n01")  # a stuck robot never picks up work
+    assert t2.status == "queued" and d.snapshot()["activeTask"] is None
+    row = next(r for r in d.snapshot()["robots"] if r["serial"] == "r1")
+    assert row["status"] == "stuck" and row["stuck"] is True
+    d.set_stuck("r1", False)  # unstuck: no conditions at all
+    assert robot.idle()
+    report(d, "r1")  # idle again: the queued task activates
+    assert t2.status == "active"
+
+
+def test_set_stuck_unknown_robot():
+    d = make_dispatcher()
+    with pytest.raises(ValueError, match="no such robot"):
+        d.set_stuck("ghost", True)
+
+
+def test_stuck_robot_is_obstacle_traffic_avoids():
+    d = make_dispatcher()
+    add_robot(d, "blocker", "n12")  # on the direct way north
+    add_robot(d, "r1", "n22")
+    d.set_stuck("blocker", True)
+    with pytest.raises(ValueError, match="busy"):
+        d.goto("blocker", "n22")  # stuck-like: dispatch cannot order it
+    t = d.goto("r1", "n02")  # routed around the stuck obstacle
+    assert t.status == "active"
+    assert "n12" not in d.map.robots["r1"].program.route()
+
+
+def test_stuck_robot_never_ordered_aside(monkeypatch):
+    d = make_dispatcher()
+    add_robot(d, "blocker", "n22")
+    add_robot(d, "r1", "n26")
+    d.set_stuck("blocker", True)
+    orders = []
+    monkeypatch.setattr(MqttTransport, "publish_program",
+                        lambda self, p: orders.append(self.serial))
+    with pytest.raises(PathNotFound):
+        d.goto("r1", "n22")  # give-way finds no idle blocker to clear
+    assert "blocker" not in orders
+
+
+# --- say (QoS 0 speech bubble) -------------------------------------------------
+def test_say_publishes_and_unknown_robot_raises(monkeypatch):
+    sent = []
+    monkeypatch.setattr(MqttTransport, "publish_say",
+                        lambda self, s: sent.append((self.serial, s.text)))
+    d = make_dispatcher()
+    add_robot(d, "r1", "n22")
+    d.say("r1", "i am fine")
+    assert sent == [("r1", "i am fine")]
+    with pytest.raises(ValueError, match="no such robot"):
+        d.say("ghost", "anyone?")

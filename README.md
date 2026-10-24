@@ -84,7 +84,11 @@ server/
 │                        task dependencies (ref) with state inheritance,
 │                        give-way (the nearest idle blocker on a blocked
 │                        path gets a direct order to a free adjacent node
-│                        away from the requester), fleet view built
+│                        away from the requester), stuck/unstuck flag (the
+│                        inspector's red button: an operator-flagged jam —
+│                        the robot turns into a stuck-like obstacle, idle
+│                        robots only), say (a QoS 0 speech bubble published
+│                        to one robot), fleet view built
 │                        only from incoming States (the fleet itself is the
 │                        robots dict on the MapGraph). Confirm handshake:
 │                        free next hop -> Confirm; blocked -> flash a
@@ -99,15 +103,26 @@ server/
 │                        onto the nearest edge with a free endpoint, then
 │                        along that edge to the free endpoint nearest the
 │                        landing point — the route search starts there
-├── transport.py         connect_broker (the one shared MQTT client) +
-│                        abstract MqttTransport: a per-robot wire over it
-│                        (<topic>/state subscription with its own callback,
-│                        <topic>/program + <topic>/confirm + <topic>/control
-│                        publishing)
+├── transport.py         connect_broker (the one shared MQTT client:
+│                        persistent session, fast reconnect, resubscribes
+│                        every open wire on reconnect — a flapped link must
+│                        not deafen the dispatcher) + abstract MqttTransport:
+│                        a per-robot wire over it (<topic>/state
+│                        subscription with its own callback, <topic>/program
+│                        + <topic>/confirm + <topic>/control + <topic>/say
+│                        (QoS 0) publishing)
+├── link_flapper.py      the 'unstable link' demo: while toggled per pod
+│                        (stats page checkbox), a daemon thread rejects the
+│                        pod's TCP inside the broker container with iptables
+│                        (RST) for LINK_FLAP_WINDOW_S of every
+│                        LINK_FLAP_PERIOD_S — the pod's MQTT link duty-cycles
+│                        dead/alive; QoS 1 + sessions survive, QoS 0 dies
 ├── robot.py             Robot(MqttTransport, RobotRecord): one dispatcher-side
 │                        robot — record + wire mixin, `status` property,
-│                        remaining_route(); registered/unregistered by the
-│                        Dispatcher (register/remove_robot)
+│                        remaining_route(); stuck/unstable operator flags,
+│                        a message counter for the UI 'last message' ticker;
+│                        registered/unregistered by the Dispatcher
+│                        (register/remove_robot)
 ├── main.py              app factory (static UI) + lifespan: on any closing
 │                        signal (SIGINT/SIGTERM -> uvicorn) the spawned pods
 │                        are removed before the server exits (graceful exit);
@@ -146,19 +161,23 @@ server/
 ├── static/index.html    one-shot UI: example.html replica, AJAX 33 ms
 │                          (DOM refreshed ~4 Hz), orange route lines, orange
 │                          action nodes, robots drawn at their last reported
-│                          pose (no interpolation), click on a node = spawn
+│                          pose (no interpolation) with speech bubbles (the
+│                          QoS 0 say echo), click on a node = spawn
 │                          event there (selected robot = direct order to
 │                          it), inspector "Take Control" + WASD teleop
 │                          (W/S drive, A/D turn 90 deg/s in 5 deg steps),
+│                          a live 'last msg +X.XXs' ticker per robot, the
+│                          red stuck/unstuck button, a say box (QoS 0),
 │                          map dropdown = soft reload + forced window
 │                          reload, "stats" page: per-pod table (CPU/RAM free,
-│                          uptime green / downtime orange) replacing the
-│                          map area; tape console (recorder+shelf maps
-│                          only): xterm.js (vendored in static/vendor)
-│                          via the console button under stats or the
-│                          backquote toggle, shelves drawn 2x with five
-│                          concentric circles (contrast ring = tape
-│                          present, dark = empty slot), the loaded tape
+│                          uptime green / downtime orange, 'unstable link'
+│                          checkbox flapping the pod's TCP via iptables)
+│                          replacing the map area; tape console
+│                          (recorder+shelf maps only): xterm.js (vendored
+│                          in static/vendor) via the console button under
+│                          stats or the backquote toggle, shelves drawn 2x
+│                          with five concentric circles (contrast ring =
+│                          tape present, dark = empty slot), the loaded tape
 │                          written on its recorder node
 └── data/                 console prefill content: jokes/ (ithappens.ru
                            stories, fetched once at build time) and
@@ -171,7 +190,7 @@ robot_sim/
 │                        — a restarted container resumes its task or idles
 │                        from the last pose)
 └── node.py              rclpy shell (params, ~/pose, ~/status topics)
-deploy: Containerfile (dispatch | robot build targets), compose.yaml,
+deploy: Containerfile (dispatch | robot | broker build targets), compose.yaml,
 mosquitto.conf — all at repo root
 ```
 
@@ -198,6 +217,9 @@ without a state counts as `offline` again.
 | `DELETE /api/robots/{serial}` | remove a robot |
 | `POST /api/robots/{serial}/orders/cancel` | cancel the robot's active order |
 | `POST /api/robots/{serial}/control` | WASD teleoperation: `{manual: true/false}` takes/releases — take is idle-robots-only (409 when busy; a controlled robot is not idle, so a second operator is refused too); while controlled the robot reports `control` status — a stuck-like obstacle traffic routes around, never assigned work or ordered aside; `{move: -1..1}` / `{turn: deg}` are motion setpoints (409 unless under control) |
+| `POST /api/robots/{serial}/stuck` | `{stuck: true/false}` — operator-flagged jam (the red inspector button): while stuck the robot reports `stuck`, is never assigned work or ordered aside, traffic routes around its node; sticking is idle-robots-only (409, task kept), unsticking is unconditional |
+| `POST /api/robots/{serial}/link` | `{unstable: true/false}` — the network-grace demo: while on, iptables inside the broker rejects the pod's TCP (RST) for `LINK_FLAP_WINDOW_S` (5) of every `LINK_FLAP_PERIOD_S` (10); the pod reconnects through the dead windows (persistent sessions, fast reconnect) — QoS 1 traffic survives, QoS 0 dies |
+| `POST /api/robots/{serial}/say` | `{text}` (1-100 chars) — a speech bubble for that robot, published at QoS 0: with the link flapping the message may never arrive; when it does, the robot echoes the bubble back with its telemetry for ~5 s |
 | `POST /api/console` | tape console (404 on maps without recorders+shelves): feed `{session, line}` — one input line, returns what it produced synchronously |
 | `GET /api/console/{session}` | drain the session's pending output: tape-fetch progress and command results that landed once robots finished |
 
@@ -210,6 +232,22 @@ A/D as one `{turn: ±5}` every 5/90 s while held — one 90 deg/s stream of
 5 deg steps, and even a single tap turns at least 5 deg. A robot parked
 off the graph when released rejoins it on its next order (orthogonal hop
 onto the nearest free edge, then along that edge to a node).
+
+Network grace (bad-network demo): the stats page carries an `unstable`
+checkbox per pod. Toggled on, the server exec's an iptables REJECT (RST)
+for that pod's IP inside the broker container — 5 s of dead TCP every
+10 s (both env-tunable: `LINK_FLAP_WINDOW_S`/`LINK_FLAP_PERIOD_S`; the
+broker image carries iptables and NET_ADMIN for exactly this). MQTT
+rides one long-lived TCP stream per pod, so the flap tears the stream;
+both paho clients reconnect fast with persistent sessions and
+resubscribe (the server re-subscribes every open wire on reconnect — a
+clean-session reconnect would silently blind it forever). In-flight
+QoS 1 messages are session-buffered and redelivered (at-least-once, so
+duplicates are possible — the wire protocol already tolerates them:
+Program application is reset+set, Confirm is stale-node-ignored, State
+is last-wins); a QoS 0 `say` sent into a dead window is simply gone.
+The inspector's `last msg +X.XXs` ticker climbs through the dead
+windows and snaps back on the next state that gets through.
 
 Tape console (recorder+shelf maps, currently `archive`; this very README
 rides on tape as `/docs/README.md`): the console button under stats — or

@@ -13,7 +13,7 @@ from pathlib import Path
 
 from lib.agent import RobotAgent
 from lib.models import MapGraph
-from lib.rpc import Confirm, Control, Program, State
+from lib.rpc import Confirm, Control, Program, Say, State
 from lib.world import Body, PhysicalWorld
 
 try:
@@ -43,7 +43,11 @@ class RobotRuntime:
             self._client = client
         else:
             assert mqtt is not None, "paho-mqtt not installed"
-            self._client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=serial)
+            # persistent session + fast reconnect: an iptables-flapped link
+            # (the 'unstable' demo) must not strand the robot for minutes
+            self._client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2,
+                                       client_id=serial, clean_session=False)
+            self._client.reconnect_delay_set(1, 2)
 
     # --- lifecycle ---------------------------------------------------------
     def start(self) -> None:
@@ -72,12 +76,15 @@ class RobotRuntime:
         client.subscribe(f"uagv/{self.serial}/program", qos=1)
         client.subscribe(f"uagv/{self.serial}/confirm", qos=1)
         client.subscribe(f"uagv/{self.serial}/control", qos=1)
+        client.subscribe(f"uagv/{self.serial}/say", qos=0)  # fire-and-forget
 
     def _on_message(self, client, userdata, msg) -> None:
         if msg.topic.endswith("/confirm"):
             self.on_wire_confirm(msg.payload)
         elif msg.topic.endswith("/control"):
             self.on_wire_control(msg.payload)
+        elif msg.topic.endswith("/say"):
+            self.on_wire_say(msg.payload)
         else:
             self.on_wire_program(msg.payload)
 
@@ -108,6 +115,16 @@ class RobotRuntime:
             return
         with self._lock:
             self.agent.receive_control(control)
+
+    def on_wire_say(self, payload: bytes | str) -> None:
+        """Entry point for Say JSON from the broker (speech bubble, QoS 0:
+        a delivery lost to a flapping link is simply gone)."""
+        try:
+            say = Say.model_validate_json(payload)
+        except Exception:
+            return
+        with self._lock:
+            self.agent.receive_say(say.text)
 
     def _publish_state(self, state: State) -> None:
         assert self._client is not None, "start() before ticking"

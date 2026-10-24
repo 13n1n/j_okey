@@ -1,6 +1,8 @@
 # Two images, one file: `dispatch` (web server) and `robot` (ROS2 Jazzy node).
 # compose.yaml builds both; robots only need the tagged `robot` image because
-# the server starts them itself through the podman socket.
+# the server starts them itself through the podman socket. The broker target
+# (also built by compose) carries iptables for the 'unstable link' demo —
+# the server exec's REJECT rules into it (NET_ADMIN, see compose.yaml).
 
 FROM docker.io/library/python:3.14-slim AS dispatch
 # uv for reproducible installs from the committed lockfile
@@ -34,3 +36,8 @@ COPY map/ /app/map/
 ENV ROS_LOCALHOST_ONLY=1 ROS_DOMAIN_ID=42
 ENTRYPOINT ["/bin/bash", "-c", "source /opt/ros/jazzy/setup.bash && exec \"$@\"", "--"]
 CMD ["python3", "/app/robot_sim/node.py"]
+
+# The MQTT broker with iptables aboard: the 'unstable link' demo (server/
+# link_flapper.py) installs REJECT rules in here to flap robot TCP streams.
+FROM docker.io/eclipse-mosquitto:2 AS broker
+RUN apk add --no-cache iptables

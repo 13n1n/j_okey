@@ -60,6 +60,31 @@ class FakeRobotFactory:
                 for s, t in sorted(cls.spawned.items())]
 
 
+class FakeLinkFlapper:
+    """Stands in for LinkFlapper: no iptables, no podman, no threads."""
+
+    toggled: dict[str, bool] = {}  # serial -> unstable flag (class: fakes are per-request)
+
+    def __init__(self, dispatcher) -> None:
+        self.dispatcher = dispatcher
+
+    def toggle(self, serial: str, on: bool) -> None:
+        with self.dispatcher._lock:  # mirror the real one: flag the robot,
+            robot = self.dispatcher.map.robots.get(serial)  # 404 for ghosts
+            if robot is None:
+                raise ValueError(f"no such robot {serial!r}")
+            robot.unstable = on
+        self.toggled[serial] = on
+
+    @classmethod
+    def stop(cls, serial: str) -> None:
+        cls.toggled.pop(serial, None)
+
+    @classmethod
+    def stop_all(cls) -> None:
+        cls.toggled.clear()
+
+
 def install_fake_robots(mp):
     """Point the server's out-of-scope dependencies at fakes; returns app."""
     import server.api as api_mod
@@ -69,6 +94,7 @@ def install_fake_robots(mp):
     Dispatcher._instances = {}  # fresh memoized singleton per app
     FakeRobotFactory.spawned = {}
     FakeRobotFactory.cleaned = False
+    FakeLinkFlapper.toggled = {}
     WIRE_CONTROLS.clear()
     mp.setattr(api_mod, "MAP", MapGraph.load("map/normal.json"))
     mp.setattr("server.dispatcher.connect_broker", lambda *a, **k: Mock())
@@ -87,6 +113,7 @@ def install_fake_robots(mp):
     mp.setattr(MqttTransport, "publish_program", echo)
     mp.setattr(MqttTransport, "publish_control", record_control)
     mp.setattr(api_mod, "PodmanRobotFactory", FakeRobotFactory)
+    mp.setattr(api_mod, "LinkFlapper", FakeLinkFlapper)
     return main_mod.create_app()
 
 

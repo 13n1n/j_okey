@@ -1,10 +1,18 @@
 import pytest
 
-from lib.rpc import AgvPosition, Confirm, Error, Part, Program, State
+from lib.rpc import AgvPosition, Confirm, Error, Part, Program, Say, State
 
 
 def test_confirm_wire_format():
     assert Confirm(node_id="n23").model_dump_json(by_alias=True) == '{"nodeId":"n23"}'
+
+
+def test_say_wire_format_and_validation():
+    assert Say(text="hi").model_dump_json(by_alias=True) == '{"text":"hi"}'
+    with pytest.raises(Exception):
+        Say(text="")  # empty bubble is not a message
+    with pytest.raises(Exception):
+        Say(text="x" * 101)
 
 
 def test_camel_case_wire_format():
@@ -53,3 +61,10 @@ def test_state_roundtrip():
     assert st2.agv_position.x == 1.0
     wire = st.wire()
     assert "agvPosition" in wire and "partIndex" in wire and "lastNodeId" in wire
+
+
+def test_state_carries_speech_bubble():
+    st = State(serial_number="rob", saying="stuck here!")
+    wire = st.wire()
+    assert wire["saying"] == "stuck here!"
+    assert State(serial_number="rob").wire().get("saying") is None  # no bubble

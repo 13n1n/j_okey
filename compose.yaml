@@ -12,7 +12,13 @@ networks:
 
 services:
   mosquitto:
-    image: docker.io/eclipse-mosquitto:2
+    build:
+      context: .
+      target: broker
+    image: j_okey/broker:latest
+    container_name: mosquitto  # the server exec's flap rules in here by name
+    cap_add:  # 'unstable link' demo: iptables REJECT inside the broker
+      - NET_ADMIN
     volumes:
       - ./mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
 
@@ -28,6 +34,9 @@ services:
       NET_NAME: j_okey
       ROBOT_IMAGE: j_okey/ros:jazzy
       PODMAN_URL: unix:///run/podman/podman.sock
+      BROKER_CONTAINER: mosquitto
+      LINK_FLAP_WINDOW_S: "5"   # s of TCP rejection...
+      LINK_FLAP_PERIOD_S: "10"  # ...every so often (the 'unstable' checkbox)
     volumes:
       - ${XDG_RUNTIME_DIR:-/run/user/1000}/podman/podman.sock:/run/podman/podman.sock
     depends_on:

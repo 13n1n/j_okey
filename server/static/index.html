@@ -88,6 +88,26 @@
         .btn:hover { background: #333; }
         .btn.active { background: #333; color: #fff; border-color: #555; }
         .btn:disabled { color: #555; cursor: not-allowed; }
+        .btn-red { background: #b91c1c; color: #fff; border-color: #7f1d1d; }
+        .btn-red:hover { background: #dc2626; }
+        .btn-red:disabled { background: #2a2a2a; }
+        .btn-green { background: #16a34a; color: #fff; border-color: #14532d; }
+        .btn-green:hover { background: #22c55e; }
+        .btn-green:disabled { background: #2a2a2a; }
+
+        .say-box { display: flex; gap: 4px; margin-top: 10px; }
+        .say-box input {
+            flex: 1;
+            background: #2a2a2a;
+            color: #ccc;
+            border: 1px solid #444;
+            border-radius: 4px;
+            padding: 4px 6px;
+            font-size: 11px;
+            font-family: var(--font-mono);
+            min-width: 0;
+        }
+        .say-box .btn { width: auto; text-align: center; margin-bottom: 0; }
 
         .fleet-header {
             display: flex;
@@ -223,6 +243,7 @@
                         <th>cpu free</th>
                         <th>ram free</th>
                         <th>uptime</th>
+                        <th>link</th>
                     </tr>
                 </thead>
                 <tbody id="stats-tbody"></tbody>
@@ -264,6 +285,13 @@
             <div class="inspector-title">Inspector</div>
             <div id="inspector-content">
                 <div class="no-selection">No robot selected</div>
+            </div>
+            <!-- static: updateInspector rebuilds the div above ~4 Hz, the
+                 text being typed must survive that -->
+            <div class="say-box" id="say-box" hidden>
+                <input type="text" id="say-input" maxlength="100"
+                       placeholder="say (QoS 0)..." autocomplete="off">
+                <button class="btn" id="say-btn">say</button>
             </div>
         </div>
     </aside>
@@ -488,7 +516,27 @@
                     this.ctx.font = '14px Consolas, monospace';
                     this.ctx.textAlign = 'center';
                     this.ctx.fillText(r.serial, px, py - 24);
+                    if (r.saying) this.drawBubble(px, py - 32, r.saying);
                 }
+            }
+
+            drawBubble(px, py, text) {  // speech bubble above the serial label
+                this.ctx.font = '11px Consolas, monospace';
+                const w = this.ctx.measureText(text).width + 12, h = 18;
+                const x = px - w / 2, y = py - h - 6;
+                this.ctx.fillStyle = '#fff';
+                this.ctx.beginPath();
+                this.ctx.roundRect(x, y, w, h, 4);
+                this.ctx.fill();
+                this.ctx.beginPath();  // tail down to the robot
+                this.ctx.moveTo(px - 4, y + h);
+                this.ctx.lineTo(px + 4, y + h);
+                this.ctx.lineTo(px, y + h + 6);
+                this.ctx.closePath();
+                this.ctx.fill();
+                this.ctx.fillStyle = '#111';
+                this.ctx.textAlign = 'center';
+                this.ctx.fillText(text, px, y + 12.5);
             }
 
             getRobotAt(mouseX, mouseY) {
@@ -657,6 +705,7 @@
                 this.statsTbody = document.getElementById('stats-tbody');
                 this.statsBusy = false;
                 this.pollCount = 0;
+                this.lastMsg = {};  // serial -> {seq, at}: 'last message' ticker
                 this.setupEvents();
                 // after setupEvents: even a console failure must not kill
                 // the map/fleet UI
@@ -705,6 +754,11 @@
                 const snap = await Backend.get('/api/state');
                 state.robots = snap.robots;
                 state.tapes = snap.tapes || null;
+                for (const r of snap.robots) {  // 'last message' ticker: a new
+                    const seen = this.lastMsg[r.serial];  // msgs count = a
+                    if (!seen || seen.seq !== r.msgs)  // state arrived just now
+                        this.lastMsg[r.serial] = { seq: r.msgs, at: performance.now() };
+                }
                 if (this.pollCount++ % 8 !== 0) return;  // DOM stays ~4 Hz: cheap, clickable
                 state.queuedTasks = snap.queuedTasks;
                 document.getElementById('queued-count').textContent = snap.queuedTasks;
@@ -724,19 +778,38 @@
 
             async pollStats() {
                 if (state.view !== 'stats' || this.statsBusy) return;
+                // a rebuild mid-click would eat the link checkbox toggle
+                const focus = document.activeElement;
+                if (focus && this.statsTbody.contains(focus)) return;
                 this.statsBusy = true;  // podman stats takes ~1 s: never overlap
                 try {
                     const pods = await Backend.get('/api/stats');
                     this.statsTbody.innerHTML = pods.length ? '' :
-                        '<tr><td colspan="4" style="color:#555;font-style:italic;">no pods</td></tr>';
+                        '<tr><td colspan="5" style="color:#555;font-style:italic;">no pods</td></tr>';
+                    const known = new Map(state.robots.map(r => [r.serial, r]));
                     for (const p of pods) {
+                        const robot = known.get(p.pod);
                         const tr = document.createElement('tr');
                         tr.innerHTML = `
                             <td>${p.pod}</td>
                             <td>${p.cpuFreePct === null ? '—' : p.cpuFreePct + '%'}</td>
                             <td>${p.ramFreePct === null ? '—' : p.ramFreePct + '%'}</td>
                             <td class="${p.running ? 'up' : 'down'}">${p.running ? 'up ' : 'down '}${p.uptime}</td>
+                            <td></td>
                         `;
+                        const link = document.createElement('input');
+                        link.type = 'checkbox';
+                        link.title = 'unstable link: flap this pod\'s TCP via iptables';
+                        if (!robot) link.disabled = true;  // pod not in the fleet
+                        else {
+                            link.checked = robot.unstable;
+                            link.addEventListener('change', () => {
+                                link.blur();  // WASD keys again
+                                Backend.post(`/api/robots/${encodeURIComponent(p.pod)}/link`,
+                                    { unstable: link.checked }).catch(() => {});
+                            });
+                        }
+                        tr.lastElementChild.appendChild(link);
                         this.statsTbody.appendChild(tr);
                     }
                 } finally {
@@ -781,6 +854,20 @@
                 });
                 document.getElementById('add-robot-btn').addEventListener('click', () =>
                     Backend.post('/api/robots').catch(console.error));
+                // say (QoS 0 speech bubble): static box, serial read at send
+                document.getElementById('say-btn').addEventListener('click', () => {
+                    const inp = document.getElementById('say-input');
+                    const text = inp.value.trim();
+                    if (!text || !state.selected) return;
+                    Backend.post(`/api/robots/${encodeURIComponent(state.selected)}/say`,
+                        { text }).catch(() => {});
+                    inp.value = '';
+                    inp.blur();  // give the WASD keys back
+                });
+                document.getElementById('say-input').addEventListener('keydown', e => {
+                    if (e.key === 'Enter')
+                        document.getElementById('say-btn').click();
+                });
                 document.getElementById('map-view-btn').addEventListener('click', () => this.setView('map'));
                 document.getElementById('stats-view-btn').addEventListener('click', () => this.setView('stats'));
                 document.getElementById('console-view-btn').addEventListener('click', () => this.toggleConsole());
@@ -880,6 +967,8 @@
 
             updateInspector() {
                 const r = state.robots.find(x => x.serial === state.selected);
+                const sayBox = document.getElementById('say-box');
+                sayBox.hidden = !r;  // static box: text survives re-renders
                 if (!r) {
                     this.inspectorContent.innerHTML =
                         '<div class="no-selection">No robot selected</div>';
@@ -888,6 +977,9 @@
                 const idx = r.route ? r.route.indexOf(r.lastNodeId) : -1;
                 const target = r.route && idx >= 0 && idx + 1 < r.route.length
                     ? r.route[idx + 1] : '-';
+                const seen = this.lastMsg[r.serial];
+                const lastMsg = seen
+                    ? `+${((performance.now() - seen.at) / 1000).toFixed(2)}s` : '-';
                 this.inspectorContent.innerHTML = `
                     <div class="inspector-row">
                         <span class="inspector-label">name:</span>
@@ -908,6 +1000,10 @@
                     <div class="inspector-row">
                         <span class="inspector-label">order:</span>
                         <span class="inspector-value">${r.programId}</span>
+                    </div>
+                    <div class="inspector-row">
+                        <span class="inspector-label">last msg:</span>
+                        <span class="inspector-value">${lastMsg}</span>
                     </div>
                 `;
                 const controlling = r.status === 'control';
@@ -930,6 +1026,22 @@
                     this.poll().catch(() => {});
                 });
                 this.inspectorContent.appendChild(ctl);
+
+                // stuck flag: red 'stuck' -> green 'unstuck'; the robot is
+                // an untouchable obstacle either way until unstuck
+                const isStuck = !!r.stuck;  // flag, not status (offline masks it)
+                const stuckBtn = document.createElement('button');
+                stuckBtn.className = 'btn ' + (isStuck ? 'btn-green' : 'btn-red');
+                stuckBtn.textContent = isStuck ? 'unstuck' : 'stuck';
+                stuckBtn.disabled = !isStuck && r.status !== 'idle';  // idle-only
+                stuckBtn.title = stuckBtn.disabled ? 'robot must be idle' : '';
+                stuckBtn.style.cssText = 'text-align:center;margin-top:4px;';
+                stuckBtn.addEventListener('click', () => {
+                    Backend.post(`/api/robots/${encodeURIComponent(r.serial)}/stuck`,
+                        { stuck: !isStuck }).catch(() => {});
+                    this.poll().catch(() => {});
+                });
+                this.inspectorContent.appendChild(stuckBtn);
 
                 const btn = document.createElement('button');
                 btn.className = 'btn';

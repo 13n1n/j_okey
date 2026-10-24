@@ -11,6 +11,8 @@ a node (or accepting a program) the robot holds, may still prepare
 Control: dispatcher -> robot WASD teleoperation (mode switch + motion
 setpoints), on <topic>/control.
 
+Say: dispatcher -> robot speech bubble, on <topic>/say at QoS 0.
+
 State: telemetry flowing back to the dispatcher.
 """
 from typing import Literal
@@ -57,6 +59,13 @@ class Program(WireModel):
         return None
 
 
+class Say(WireModel):
+    """Dispatcher -> robot one-liner, published at QoS 0 (fire-and-forget:
+    a message lost to a flapping link is lost — the point of the demo).
+    The robot holds the text as its speech bubble for a few seconds."""
+    text: str = Field(min_length=1, max_length=100)
+
+
 class Confirm(WireModel):
     node_id: str  # the node the robot occupies; stale confirms are ignored
 
@@ -95,4 +104,5 @@ class State(WireModel):
     waiting: bool = False  # a wait/grab/drop dwell is running
     gated: bool = False  # holding at last_node_id until a dispatcher confirm
     manual: bool = False  # teleoperated: the dispatcher must not touch it
+    saying: str | None = None  # speech bubble text, until it expires
     errors: list[Error] = Field(default_factory=list)

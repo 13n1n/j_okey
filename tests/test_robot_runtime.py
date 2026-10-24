@@ -100,6 +100,18 @@ def test_status_json_shape(rig):
     assert "agvPosition" in st
 
 
+def test_say_roundtrip_through_runtime(rig):
+    rt, client = rig
+    rt.on_wire_say('{"text": "beep"}')
+    assert rt.agent.build_state().saying == "beep"
+    states = [json.loads(p) for t, p in client.published
+              if t == "uagv/rob-1/state"]
+    assert states and states[-1]["saying"] == "beep"  # rides the telemetry
+    rt.on_wire_say('{"text": ""}')  # invalid bubble: ignored
+    rt.on_wire_say("garbage")
+    assert rt.agent.build_state().saying == "beep"
+
+
 def test_real_paho_client_constructible():
     rt = RobotRuntime("rob-2", MAP, 1.0, 1.0)  # creates real paho client, no connect
     assert rt._client is not None

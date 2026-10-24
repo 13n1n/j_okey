@@ -2,7 +2,7 @@ import math
 
 import pytest
 
-from lib.agent import RobotAgent
+from lib.agent import SAY_TTL, RobotAgent
 from lib.models import MapGraph
 from lib.rpc import Control, Part, Program, State
 from lib.world import TICK, Body, PhysicalWorld
@@ -280,3 +280,20 @@ def test_manual_drive_occupies_nearest_node():
     agent.receive_control(Control(move=1))  # east, straight through n23
     _advance(world, agent, 0.8)  # ~1.2 m: past n23 (1.0 m), short of n24
     assert agent.last_node_id == "n23"
+
+
+# --- say (QoS 0 speech bubble) ----------------------------------------------
+def test_say_shows_and_fades():
+    states = []
+    world, agent = _agent_at("n22", states.append)
+    agent.receive_say("hello fleet")
+    assert agent.build_state().saying == "hello fleet"
+    run((world, agent, states), SAY_TTL + 0.2)
+    assert agent.build_state().saying is None  # bubble expired
+
+
+def test_say_rides_telemetry():
+    states = []
+    world, agent = _agent_at("n22", states.append)
+    agent.receive_say("over the wire")
+    assert states and states[-1].saying == "over the wire"

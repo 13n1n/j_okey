@@ -17,6 +17,9 @@ class RobotRecord:
         self.program: Program | None = None
         self.task_id: str | None = None
         self.manual = False  # WASD teleoperation: untouchable obstacle
+        self.stuck = False  # operator-flagged jam: same untouchable status
+        self.unstable = False  # 'unstable link' demo: iptables flaps its stream
+        self.msgs = 0  # states applied so far (UI 'last message' ticker)
         self.assigned_at = 0.0  # monotonic stamp of the last activation (acceptance grace)
         self.hold_since = 0.0  # gated-hold watchdog: waiting on hold_next since
         self.hold_next: str | None = None
@@ -24,6 +27,7 @@ class RobotRecord:
     def apply(self, state: State) -> None:
         self.state = state
         self.updated = time.monotonic()
+        self.msgs += 1
 
     def connected(self) -> bool:
         return (time.monotonic() - self.updated) < CONNECTED_TIMEOUT
@@ -31,9 +35,11 @@ class RobotRecord:
     def idle(self) -> bool:
         # task_id set = program in flight, acceptance not yet back: not idle,
         # or the next _assign() call overwrites the pending task
-        # manual = a human is driving: never hand it work
+        # manual = a human is driving, stuck = operator-flagged jam:
+        # never hand it work
         return (self.connected() and self.task_id is None
-                and not self.state.program_id and not self.manual)
+                and not self.state.program_id
+                and not self.manual and not self.stuck)
 
 
 class Robot(MqttTransport, RobotRecord):
@@ -56,6 +62,8 @@ class Robot(MqttTransport, RobotRecord):
             return "offline"
         if self.manual:
             return "control"  # stuck-like: traffic avoids it, dispatch can't
+        if self.stuck:
+            return "stuck"  # operator-flagged jam: traffic avoids it too
         st = self.state
         if st.errors:
             return "error"

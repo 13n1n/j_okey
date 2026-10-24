@@ -10,7 +10,8 @@ the robot holds (rotate/wait parts may still prepare) until the dispatcher
 confirms the node it stands on.
 
 Manual (WASD) control overrides all of that: while teleoperated the agent
-ignores programs and follows motion setpoints only.
+ignores programs and follows motion setpoints only. Say messages (QoS 0)
+are pure decoration: a speech bubble held SAY_TTL seconds, nothing more.
 """
 import math
 from collections.abc import Callable
@@ -25,6 +26,7 @@ REACH = 0.15  # m: move part target considered reached
 STATE_PERIOD = 1.0 / 15.0  # s: state emission rate (>= 15 Hz telemetry)
 GRIND_LIMIT = 0.5  # s of pushing into a wall before flagging an error
 NEAR_NODE = 0.35  # m: a manually driven robot occupies the nearest node
+SAY_TTL = 5.0  # s: how long a Say speech bubble stays up
 
 IDLE = "idle"
 MOVING = "moving"
@@ -53,6 +55,8 @@ class RobotAgent:
         self._manual = False  # WASD teleoperation active (programs ignored)
         self._manual_move = 0  # -1/0/1 while manual
         self._manual_heading: float | None = None  # accumulated turn target
+        self._say: str | None = None  # speech bubble text, while _say_left > 0
+        self._say_left = 0.0
 
     # --- program intake -------------------------------------------------------
     def receive_program(self, serial: str, program: Program) -> None:
@@ -78,6 +82,13 @@ class RobotAgent:
                 self._manual_heading = (base + math.radians(control.turn)) \
                     % (2.0 * math.pi)
         self._sink(self.build_state())
+
+    def receive_say(self, text: str) -> None:
+        """Speech bubble (QoS 0 fire-and-forget on the wire): show it,
+        let it fade on its own timer."""
+        self._say = text
+        self._say_left = SAY_TTL
+        self._sink(self.build_state())  # bubble rides the next telemetry
 
     def on_confirm(self, node_id: str) -> None:
         """Dispatcher released the gate for `node_id`; stale ids ignored."""
@@ -111,6 +122,10 @@ class RobotAgent:
         else:
             self.body.command(0.0, self.body.heading)
             self._track_grind(0.0)
+        if self._say_left > 0.0:  # the speech bubble fades on its own clock
+            self._say_left -= dt
+            if self._say_left <= 0.0:
+                self._say = None
         self._emit_state(dt)
 
     def _tick_manual(self, dt: float) -> None:
@@ -270,6 +285,7 @@ class RobotAgent:
             waiting=self._dwell > 0.0,
             gated=self._gate is not None,
             manual=self._manual,
+            saying=self._say,
             errors=[e.model_copy() for e in self._errors],
         )
 

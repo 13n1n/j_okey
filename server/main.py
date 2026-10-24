@@ -21,7 +21,9 @@ STATIC = Path(__file__).parent / "static"
 async def lifespan(app: FastAPI):
     yield
     try:
-        api.PodmanRobotFactory.cleanup()  # late-bound: tests patch it
+        api.LinkFlapper.stop_all()  # late-bound: tests patch it; also kills
+        # the flap threads before the pods they flap for are swept
+        api.PodmanRobotFactory.cleanup()
     except Exception as e:  # noqa: BLE001 - shutdown must always complete
         print(f"graceful-exit cleanup failed: {e}", file=sys.stderr)
 

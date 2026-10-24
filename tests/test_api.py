@@ -221,3 +221,75 @@ def test_map_switch_soft_reloads_the_server(client):
     assert client.post("/api/map", json={"name": "normal"}).json()["name"] == "normal"
     client.post("/api/robots")  # spawning works again on the fresh map
     assert len(client.get("/api/state").json()["robots"]) == 1
+
+
+# --- stuck (operator-flagged jam) ---------------------------------------------
+def test_stuck_roundtrip_idle_only(client):
+    client.post("/api/robots")
+    serial = client.get("/api/state").json()["robots"][0]["serial"]
+    client.post("/api/tasks", json={"node": "n00"})
+    busy = next(x for x in client.get("/api/state").json()["robots"]
+                if x["serial"] == serial)
+    assert client.post(f"/api/robots/{serial}/stuck",
+                       json={"stuck": True}).status_code == 409  # busy: keep task
+    d = dispatcher()  # free it the way a real robot would report
+    node = d.map.node("n00")
+    d._on_state(serial, State(serial_number=serial, program_id="",
+                               last_node_id="n00",
+                               agv_position=AgvPosition(x=node.x, y=node.y, theta=0.0)))
+    assert client.post(f"/api/robots/{serial}/stuck",
+                       json={"stuck": True}).json() == {"stuck": True}
+    row = next(x for x in client.get("/api/state").json()["robots"]
+               if x["serial"] == serial)
+    assert row["status"] == "stuck" and row["stuck"] is True
+    assert client.post(f"/api/robots/{serial}/stuck",
+                       json={"stuck": False}).json() == {"stuck": False}
+    row = next(x for x in client.get("/api/state").json()["robots"]
+               if x["serial"] == serial)
+    assert row["status"] == "idle"
+    assert client.post("/api/robots/ghost/stuck",
+                       json={"stuck": True}).status_code == 404
+
+
+def test_stuck_robot_gets_no_new_work(client):
+    client.post("/api/robots")
+    serial = client.get("/api/state").json()["robots"][0]["serial"]
+    client.post(f"/api/robots/{serial}/stuck", json={"stuck": True})
+    client.post("/api/tasks", json={"node": "n00"})
+    snap = client.get("/api/state").json()
+    assert all(x["programId"] == "-" for x in snap["robots"])
+    assert snap["queuedTasks"] == 1
+
+
+# --- unstable link (iptables demo) ---------------------------------------------
+def test_link_toggle_roundtrip(client):
+    import server.api as api_mod
+    fake = api_mod.LinkFlapper  # the fake the app actually runs with
+    client.post("/api/robots")
+    serial = client.get("/api/state").json()["robots"][0]["serial"]
+    assert client.post(f"/api/robots/{serial}/link",
+                       json={"unstable": True}).json() == {"unstable": True}
+    assert fake.toggled == {serial: True}
+    row = next(x for x in client.get("/api/state").json()["robots"]
+               if x["serial"] == serial)
+    assert row["unstable"] is True
+    assert client.post(f"/api/robots/{serial}/link",
+                       json={"unstable": False}).json() == {"unstable": False}
+    assert client.post("/api/robots/ghost/link",
+                       json={"unstable": True}).status_code == 404
+    client.delete(f"/api/robots/{serial}")  # removal stops the flapper
+    assert serial not in fake.toggled
+
+
+# --- say (QoS 0 speech bubble) ----------------------------------------------------
+def test_say_roundtrip_and_validation(client):
+    client.post("/api/robots")
+    serial = client.get("/api/state").json()["robots"][0]["serial"]
+    assert client.post(f"/api/robots/{serial}/say",
+                       json={"text": "hello"}).json() == {"said": "hello"}
+    assert client.post(f"/api/robots/{serial}/say",
+                       json={"text": ""}).status_code == 422
+    assert client.post(f"/api/robots/{serial}/say",
+                       json={"text": "x" * 101}).status_code == 422
+    assert client.post("/api/robots/ghost/say",
+                       json={"text": "hi"}).status_code == 404

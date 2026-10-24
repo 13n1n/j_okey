@@ -33,7 +33,7 @@ import threading
 import time
 
 from lib.models import ACTIONS, Edge, MapGraph, PathNotFound, Task
-from lib.rpc import Control, Part, Program, State
+from lib.rpc import Control, Part, Program, Say, State
 from lib.singleton import PyMemoizedSafe
 from lib.world import angle_diff
 from server.console import ConsoleService
@@ -225,6 +225,32 @@ class Dispatcher(metaclass=PyMemoizedSafe):
                 raise ValueError(f"no such robot {serial!r}")
             robot.manual = False
             robot.publish_control(Control(manual=False))
+            return robot
+
+    def set_stuck(self, serial: str, stuck: bool) -> Robot:
+        """Operator-flagged jam (the red inspector button): the robot turns
+        into a stuck-like obstacle — dispatch never assigns it work or
+        orders it aside, traffic routes around its node. Idle robots only
+        (ValueError otherwise): a busy one keeps its task, exactly like
+        take_control; unsticking needs no conditions at all."""
+        with self._lock:
+            robot = self.map.robots.get(serial)
+            if robot is None:
+                raise ValueError(f"no such robot {serial!r}")
+            if stuck and not robot.idle():
+                raise ValueError(f"robot {serial!r} is busy")
+            robot.stuck = stuck
+            return robot
+
+    def say(self, serial: str, text: str) -> Robot:
+        """Speech bubble, QoS 0 fire-and-forget down the wire: a flapping
+        link eats it — the point of the demo. The robot echoes the bubble
+        back with its telemetry until it fades."""
+        with self._lock:
+            robot = self.map.robots.get(serial)
+            if robot is None:
+                raise ValueError(f"no such robot {serial!r}")
+            robot.publish_say(Say(text=text))
             return robot
 
     def _recover_unaccepted(self, robot: Robot) -> None:
@@ -512,6 +538,10 @@ class Dispatcher(metaclass=PyMemoizedSafe):
                     "errors": [e.error_type for e in r.state.errors] or ["-"],
                     "route": route,
                     "actionNodes": action_nodes,
+                    "stuck": r.stuck,
+                    "unstable": r.unstable,
+                    "saying": r.state.saying,
+                    "msgs": r.msgs,
                 })
             return {
                 "queuedTasks": len(self.queued()),

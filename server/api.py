@@ -9,8 +9,9 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field, field_validator
 
 from lib.models import ACTIONS, MapGraph, PathNotFound
-from lib.rpc import Control
+from lib.rpc import Control, Say
 from server.dispatcher import Dispatcher
+from server.link_flapper import LinkFlapper
 from server.robots_factory import PodmanRobotFactory
 
 router = APIRouter(prefix="/api")
@@ -56,6 +57,14 @@ class ControlIn(BaseModel):
     turn: float | None = Field(None, ge=-45.0, le=45.0)  # deg step (5 from the UI)
 
 
+class StuckIn(BaseModel):
+    stuck: bool
+
+
+class LinkIn(BaseModel):
+    unstable: bool  # the iptables stream-flapping demo (stats tab checkbox)
+
+
 class MapIn(BaseModel):
     name: str
 
@@ -98,6 +107,7 @@ def post_map(body: MapIn):
         d._client.loop_stop()  # the old shared client dies with its dispatcher
     except Exception:  # noqa: BLE001 - a dead client must not block the switch
         pass
+    LinkFlapper.stop_all()  # no pods left to flap
     PodmanRobotFactory.cleanup()
     Dispatcher._instances = {}
     MAP = MapGraph.load(f"map/{body.name}.json")
@@ -209,6 +219,7 @@ def delete_robot(serial: str):
     d = Dispatcher(MAP.name, map_graph=MAP)
     if serial not in d.serials():
         raise HTTPException(404, "no such robot")
+    LinkFlapper.stop(serial)  # first: a still-flapped IP would leak its rule
     PodmanRobotFactory(d, d.map, map_name=d.map.name).destroy(serial)
 
 
@@ -255,3 +266,42 @@ def post_control(serial: str, body: ControlIn):
         raise HTTPException(409, "robot is not under manual control")
     robot.publish_control(Control(move=body.move, turn=body.turn))
     return {"serial": serial}
+
+
+@router.post("/robots/{serial}/stuck")
+def post_stuck(serial: str, body: StuckIn):
+    """Operator-flagged jam (idle robots only — 409 otherwise, task kept):
+    the robot is never assigned work or ordered aside; traffic routes
+    around it. Unsticking has no conditions."""
+    d = Dispatcher(MAP.name, map_graph=MAP)
+    try:
+        d.set_stuck(serial, body.stuck)
+    except ValueError as e:
+        code = 404 if "no such robot" in str(e) else 409
+        raise HTTPException(code, str(e)) from None
+    return {"stuck": body.stuck}
+
+
+@router.post("/robots/{serial}/link")
+def post_link(serial: str, body: LinkIn):
+    """'Unstable link' demo: while on, the broker iptables-rejects the pod's
+    TCP for LINK_FLAP_WINDOW_S of every LINK_FLAP_PERIOD_S — the fleet must
+    reconnect robustly (persistent sessions, QoS 1)."""
+    d = Dispatcher(MAP.name, map_graph=MAP)
+    try:
+        LinkFlapper(d).toggle(serial, body.unstable)
+    except ValueError as e:
+        raise HTTPException(404, str(e)) from None
+    return {"unstable": body.unstable}
+
+
+@router.post("/robots/{serial}/say")
+def post_say(serial: str, body: Say):
+    """Speech bubble over QoS 0: fire-and-forget — with the link flapping,
+    the message may never arrive (that is the demo)."""
+    d = Dispatcher(MAP.name, map_graph=MAP)
+    try:
+        d.say(serial, body.text)
+    except ValueError as e:
+        raise HTTPException(404, str(e)) from None
+    return {"said": body.text}
