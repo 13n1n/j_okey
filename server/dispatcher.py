@@ -25,6 +25,7 @@ No persistent state: everything lives in RAM. Only robots registered via
 the API are tracked — State messages from unknown serials are ignored, so
 no ghosts survive a server restart.
 """
+from collections.abc import Sequence
 import itertools
 import math
 import os
@@ -450,7 +451,7 @@ class Dispatcher(metaclass=PyMemoizedSafe):
         self._active_task_id = task.id
         robot.publish_program(program)
 
-    def _clear_nearest_idle_blocker(self, blockers, requester: Robot,
+    def _clear_nearest_idle_blocker(self, blockers: Sequence[Robot], requester: Robot,
                                     goal: str | None = None) -> None:
         """Give way: the nearest idle blocker on a blocked path is ordered
         (goto) to a free adjacent node, preferring the one farthest from

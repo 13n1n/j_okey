@@ -591,6 +591,26 @@ def test_goto_blocked_by_busy_robot_raises():
         d.goto("r1", "n26")       # no idle blocker can clear it -> 409
 
 
+def test_goto_gives_way_past_stuck_blocker_via_detour():
+    # the incident: a stuck robot on the direct route, an idle robot
+    # holding the only detour — the order must queue + give way, not 409
+    d = make_dispatcher()
+    add_robot(d, "r1", "n10")
+    add_robot(d, "r2", "n20")
+    add_robot(d, "r3", "n01")
+    d.set_stuck("r2", True)
+    t = d.goto("r1", "n30")
+    assert t.status == "queued" and t.preferred == "r1"
+    r2, r3 = d.map.robots["r2"], d.map.robots["r3"]
+    assert r2.task_id is None  # stuck robots are never ordered aside
+    assert r3.task_id is not None  # the detour blocker gives way...
+    assert r3.program.route() == ["n02"]  # ...one hop aside, off the corridor
+    report(d, "r3", node_id="n02")  # give-way done: corridor free
+    report(d, "r1")  # any state retriggers assignment
+    assert t.status == "active" and t.assigned_to == "r1"
+    assert "n20" not in d.map.robots["r1"].program.route()
+
+
 def test_blocked_path_sends_idle_blocker_away():
     d = make_dispatcher()
     add_robot(d, "r1", "n22")

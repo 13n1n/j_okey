@@ -180,6 +180,20 @@ def test_path_not_found_carries_blockers(map_graph):
     assert [r.serial for r in ei.value.blockers] == ["r-busy"]
 
 
+def test_path_not_found_carries_frontier_blockers_on_detours(map_graph):
+    # a blocker on the direct route, another on the only detour: the
+    # frontier sees both — give-way may clear either
+    map_graph.robots["r-stuck"] = SimpleNamespace(
+        serial="r-stuck", program=None,
+        state=State(serial_number="r-stuck", last_node_id="n20"))
+    map_graph.robots["r-aside"] = SimpleNamespace(
+        serial="r-aside", program=None,
+        state=State(serial_number="r-aside", last_node_id="n01"))
+    with pytest.raises(PathNotFound) as ei:
+        map_graph.shortest_path("n10", "n30")
+    assert {r.serial for r in ei.value.blockers} == {"r-stuck", "r-aside"}
+
+
 def test_path_not_found_without_physical_route_has_no_blockers(map_graph):
     with pytest.raises(PathNotFound) as ei:
         map_graph.shortest_path("n00", "not-a-node")

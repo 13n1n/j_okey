@@ -47,7 +47,9 @@ lib/                     shared domain (pure python + pydantic, no FastAPI) —
 │                        robot's remaining route, the driven tail freed
 │                        as it advances; edges touching those cost inf;
 │                        start == goal = the stay move; PathNotFound
-│                        carries the blockers on the traffic-free path) +
+│                        carries the blockers met at the search
+│                        frontier — every busy node the reachable
+│                        region touches, detours included) +
 │                        nearest_edge(x, y, blocked) (closest point on the
 │                        closest edge with a free endpoint — the orthogonal
 │                        anchor an offroad robot rejoins the graph through)

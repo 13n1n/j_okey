@@ -15,8 +15,9 @@ from lib.protos import RoboProto
 
 class PathNotFound(Exception):
     """No route between two nodes (unknown node or busy traffic cut the
-    graph). `blockers` are the robots occupying the traffic-free path —
-    the dispatcher may send idle ones away (give way)."""
+    graph). `blockers` are the robots met at the search frontier — every
+    busy node the reachable region touches, detours included — the
+    dispatcher may send idle ones away (give way)."""
 
     def __init__(self, message: str, blockers=()) -> None:
         super().__init__(message)
@@ -217,10 +218,13 @@ class MapGraph(BaseModel):
         occupancy). start == goal is the stay move (cost 1 — the dispatcher
         compiles it as a 1 s wait on the node). Raises PathNotFound —
         including when the only route would cross busy traffic; the
-        exception then carries the blockers on the traffic-free path."""
+        exception then carries the blockers met at the search frontier:
+        every robot on a busy node the reachable region touches, detours
+        included."""
         if start == goal:
             return [start]
-        busy = self.busy_nodes(exclude_serial)
+        occ = self.occupancy(exclude_serial)
+        busy = set(occ)
         busy.discard(start)  # the start node is where this robot stands —
         # others' claims on it are exactly why it may need to drive out
         cost = edge_cost or self.traffic_cost(busy)
@@ -229,6 +233,8 @@ class MapGraph(BaseModel):
             raise PathNotFound(f"{start!r} -> {goal!r}: node not in graph")
         dist = {start: 0.0}
         prev: dict[str, str] = {}
+        seen: set[int] = set()  # id() of blockers already collected
+        blockers: list = []
         heap: list[tuple[float, str]] = [(0.0, start)]
         while heap:
             d, cur = heapq.heappop(heap)
@@ -240,29 +246,19 @@ class MapGraph(BaseModel):
             if d > dist.get(cur, float("inf")):
                 continue
             for nxt, edge in adj[cur]:
-                nd = d + cost(edge)
+                c = cost(edge)
+                if math.isinf(c):  # blocked hop: collect who is in the way,
+                    for r in occ.get(nxt, ()):  # nobody relaxes through
+                        if id(r) not in seen:
+                            seen.add(id(r))
+                            blockers.append(r)
+                    continue
+                nd = d + c
                 if nd < dist.get(nxt, float("inf")):
                     dist[nxt] = nd
                     prev[nxt] = cur
                     heapq.heappush(heap, (nd, nxt))
-        raise PathNotFound(f"no route {start!r} -> {goal!r}",
-                           self._static_blockers(start, goal, exclude_serial))
-
-    def _static_blockers(self, start: str, goal: str,
-                         exclude_serial: str | None) -> list:
-        """Robots occupying the traffic-free path: who is in the way."""
-        try:
-            static = self.shortest_path(start, goal, edge_cost=lambda e: e.length)
-        except PathNotFound:
-            return []  # not even a physical route exists
-        occ = self.occupancy(exclude_serial)
-        seen, blockers = set(), []
-        for n in static:
-            for r in occ.get(n, ()):
-                if id(r) not in seen:
-                    seen.add(id(r))
-                    blockers.append(r)
-        return blockers
+        raise PathNotFound(f"no route {start!r} -> {goal!r}", blockers)
 
 
 WAIT = "wait"
